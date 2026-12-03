@@ -1,0 +1,102 @@
+#--------------------------------------------------------------------
+# Example Environment Configuration file
+#
+# This file can be used as a starting point for your own
+# custom .env files, and contains most of the possible settings
+# available in a default install.
+#
+# By default, all of the settings are commented out. If you want
+# to override the setting, you must un-comment it by removing the '#'
+# at the beginning of the line.
+#--------------------------------------------------------------------
+
+#--------------------------------------------------------------------
+# ENVIRONMENT
+#--------------------------------------------------------------------
+
+# CI_ENVIRONMENT = production
+
+#--------------------------------------------------------------------
+# APP
+#--------------------------------------------------------------------
+
+# app.baseURL = ''
+# If you have trouble with `.`, you could also use `_`.
+# app_baseURL = ''
+# app.forceGlobalSecureRequests = false
+# app.CSPEnabled = false
+
+#--------------------------------------------------------------------
+# DATABASE
+#--------------------------------------------------------------------
+
+# GreenPulse database. Create this database in MariaDB before running migrations.
+DB_HOST = 127.0.0.1
+DB_PORT = 3306
+DB_DATABASE = login_system
+DB_USERNAME = root
+DB_PASSWORD =
+
+# CI4-native overrides are also supported:
+# database.default.hostname = 127.0.0.1
+# database.default.database = login_system
+# database.default.username = root
+# database.default.password =
+# database.default.DBDriver = MySQLi
+# database.default.DBPrefix =
+# database.default.port = 3306
+
+# SMTP settings are optional; leave blank until configured with your provider.
+SMTP_HOST = smtp.gmail.com
+SMTP_PORT = 587
+SMTP_ENCRYPTION = tls
+SMTP_USERNAME =
+SMTP_PASSWORD =
+SMTP_FROM_EMAIL =
+SMTP_FROM_NAME = GreenPulse
+
+# Scheduled GreenPulse maintenance options.
+NOTIFICATIONS_ENABLED = true
+ALERT_EMAILS =
+ALERT_DELAY_SECONDS = 300
+OFFLINE_DELAY_SECONDS = 300
+COMMAND_ALERT_DELAY_SECONDS = 60
+ALERT_REPEAT_SECONDS = 3600
+ALERT_MAX_EMAILS = 3
+ALERT_HOURLY_LIMIT = 10
+BACKUP_KEEP = 14
+
+# If you use MySQLi as tests, first update the values of Config\Database::$tests.
+# database.tests.hostname = localhost
+# database.tests.database = ci4_test
+# database.tests.username = root
+# database.tests.password = root
+# database.tests.DBDriver = MySQLi
+# database.tests.DBPrefix =
+# database.tests.charset = utf8mb4
+# database.tests.DBCollat = utf8mb4_general_ci
+# database.tests.port = 3306
+
+#--------------------------------------------------------------------
+# ENCRYPTION
+#--------------------------------------------------------------------
+
+# encryption.key =
+
+#--------------------------------------------------------------------
+# SESSION
+#--------------------------------------------------------------------
+
+# session.driver = 'CodeIgniter\Session\Handlers\FileHandler'
+# session.savePath = null
+
+#--------------------------------------------------------------------
+# LOGGER
+#--------------------------------------------------------------------
+
+# logger.threshold = 4
+
+# Sensor freshness and alert persistence (seconds)
+# SENSOR_STALE_SECONDS = 120
+# SENSOR_ALERT_SECONDS = 60
+# SENSOR_RECOVERY_SECONDS = 60
