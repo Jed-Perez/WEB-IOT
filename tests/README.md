@@ -1,5 +1,7 @@
 # Running Application Tests
 
+Email and backup controls: run `node --test tests/operations.test.cjs` and, with MySQL running, `php tests/integration/operations.php`. The integration check shadows application tables with connection-local temporary tables and uses fake SMTP and backup transports; it never sends email or changes real accounts, alerts or backups.
+
 This is the quick-start to CodeIgniter testing. Its intent is to describe what
 it takes to set up your application and get it ready to run unit tests.
 It is not intended to be a full description of the test features that you can
@@ -110,6 +112,20 @@ Writing tests is an art, and there are many resources available to help learn ho
 Review the links above and always pay attention to your code coverage.
 
 ### Database Tests
+
+GreenPulse telemetry regression checks:
+
+```powershell
+php vendor/bin/phpunit --no-coverage tests/unit
+node --test tests/dashboard-*.test.cjs tests/calibration.test.cjs tests/integration/telemetry-api.test.cjs
+php tests/integration/partial-telemetry.php
+php tests/integration/sensor-reliability.php
+php tests/integration/registration-verification.php
+```
+
+The HTTP test starts a loopback PHP server and exercises the actual application routes, authentication, controller, validation, and error handling. Every request shadows the relevant database tables with connection-local temporary tables and a test-only device key. The standalone database checks also use temporary tables. They require the existing schema but do not insert test sensor readings into live history. Never serve `tests/` as the application's document root; the supported document root is `public/`.
+
+The registration check exercises the controller and user model with temporary users/rate-limit tables and captured email. It checks account creation only after verification, code replay, expiry, attempt/resend limits, mail failure, CSRF, and administrator approval. It sends no real email and needs no SMTP credentials.
 
 Tests can include migrating, seeding, and testing against a mock or live database.
 Be sure to modify the test case (or create your own) to point to your seed and migrations

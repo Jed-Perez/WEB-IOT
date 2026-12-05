@@ -26,6 +26,12 @@ class ImproveSensorReliability extends Migration
 
     public function down()
     {
+        $stored = $this->db->query('SELECT COUNT(*) AS total FROM telemetry
+            WHERE water_temperature IS NOT NULL OR diagnostics IS NOT NULL')->getRowArray();
+        $alertState = $this->db->query('SELECT COUNT(*) AS total FROM sensor_alert_state')->getRowArray();
+        if ((int) $stored['total'] > 0 || (int) $alertState['total'] > 0) {
+            throw new \RuntimeException('Cannot remove water-temperature or diagnostic columns while these readings or alert states are stored.');
+        }
         $this->db->query('DROP TABLE IF EXISTS sensor_alert_state');
         $this->db->query("DELETE FROM sensor_thresholds WHERE sensor_key = 'water_temperature'");
         $this->db->query('ALTER TABLE telemetry DROP COLUMN water_temperature, DROP COLUMN diagnostics');

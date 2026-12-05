@@ -7,19 +7,25 @@ use App\Core\{Database as DB, Mailer};
 
 final class Notifications
 {
-    public function run(?callable $send = null): array
+    public static function recipients(array $config): array
+    {
+        $admins = array_column(DB::query("SELECT email FROM users WHERE role = 'Administrator' AND status = 'Active'")->get_result()->fetch_all(MYSQLI_ASSOC), 'email');
+        $recipients = array_map(static fn($email) => strtolower(trim($email)), array_merge($admins, $config['recipients']));
+        return array_values(array_unique(array_filter($recipients, fn($email) => filter_var($email, FILTER_VALIDATE_EMAIL))));
+    }
+
+    public function run(?callable $send = null, int $batchSize = 25): array
     {
         $config = (new \Config\GreenPulseOperations())->settings();
-        $lock = 'gp-notifications-' . DB::query('SELECT DATABASE() db')->get_result()->fetch_assoc()['db'];
-        if (!(int) DB::query('SELECT GET_LOCK(?, 0) acquired', [$lock])->get_result()->fetch_assoc()['acquired']) return ['status' => 'busy', 'sent' => 0];
+        $lock = 'gp-notifications-' . substr(hash('sha256', DB::query('SELECT DATABASE() db')->get_result()->fetch_assoc()['db']), 0, 32);
+        if (!(int) DB::query('SELECT GET_LOCK(?, 0) acquired', [$lock])->get_result()->fetch_assoc()['acquired']) return ['status' => 'busy', 'sent' => 0, 'detail' => 'Notification processing is already running.'];
         try {
             $this->detect($config);
             DB::query('DELETE FROM rate_limits WHERE resets_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
             DB::query('DELETE FROM remember_tokens WHERE expires_at <= UTC_TIMESTAMP()');
-            $recipients = $config['recipients'] ?: array_column(DB::query("SELECT email FROM users WHERE role = 'Administrator' AND status = 'Active'")->get_result()->fetch_all(MYSQLI_ASSOC), 'email');
-            $recipients = array_values(array_unique(array_filter($recipients, fn($email) => filter_var($email, FILTER_VALIDATE_EMAIL))));
+            $recipients = self::recipients($config);
             if (!$config['notifications_enabled'] || (!$send && !Mailer::configured()) || !$recipients) {
-                return $this->result('waiting', 0, 'Email delivery is waiting for SMTP configuration, enabled notifications, and an active recipient.');
+                return $this->result('waiting', 0, !$config['notifications_enabled'] ? 'Alert emails are disabled. Enable NOTIFICATIONS_ENABLED in the server configuration.' : (!$send && !Mailer::configured() ? 'SMTP settings are incomplete. Configure SMTP on the server, then run Check SMTP.' : 'No valid alert recipient. Set ALERT_EMAILS or activate an administrator account with a valid email.'));
             }
             foreach (DB::query('SELECT * FROM notification_incidents WHERE resolved_at IS NULL')->get_result()->fetch_all(MYSQLI_ASSOC) as $incident) {
                 $delay = match ($incident['kind']) { 'abnormal' => $config['abnormal_delay'], 'offline' => $config['offline_delay'], default => $config['command_delay'] };
@@ -34,7 +40,8 @@ final class Notifications
             $sent = 0; $failed = 0;
             // A process dying after SMTP acceptance can cause one duplicate on retry.
             // Persist per-recipient delivery and bound both retries and repeats.
-            $pending = DB::query("SELECT d.*, i.message, i.kind FROM notification_deliveries d JOIN notification_incidents i ON i.id = d.incident_id WHERE d.status = 'pending' AND d.next_attempt_at <= UTC_TIMESTAMP() AND i.resolved_at IS NULL AND d.generation = i.generation ORDER BY d.id LIMIT 25")->get_result()->fetch_all(MYSQLI_ASSOC);
+            $batchSize = max(1, min(25, $batchSize));
+            $pending = DB::query("SELECT d.*, i.message, i.kind FROM notification_deliveries d JOIN notification_incidents i ON i.id = d.incident_id WHERE d.status = 'pending' AND d.next_attempt_at <= UTC_TIMESTAMP() AND i.resolved_at IS NULL AND d.generation = i.generation ORDER BY d.id LIMIT $batchSize")->get_result()->fetch_all(MYSQLI_ASSOC);
             foreach ($pending as $delivery) {
                 if (!in_array($delivery['recipient'], $recipients, true)) {
                     DB::query("UPDATE notification_deliveries SET status = 'cancelled' WHERE id = ?", [$delivery['id']]);
@@ -46,7 +53,22 @@ final class Notifications
                     continue;
                 }
                 try {
-                    ($send ?? [new Mailer(), 'sendNotification'])($delivery['recipient'], 'GreenPulse: ' . $delivery['kind'], $delivery['message']);
+                    $title = match ($delivery['kind']) {
+                        'abnormal' => 'Sensor reading outside target',
+                        'offline' => 'Greenhouse device offline',
+                        'command' => 'Equipment command not confirmed',
+                        default => 'Greenhouse alert',
+                    };
+                    $action = match ($delivery['kind']) {
+                        'abnormal' => 'Review the current readings and growing targets. Check the sensor and greenhouse conditions, then address the condition outside the target range.',
+                        'offline' => 'Check the controller power, Wi-Fi and internet connection. Confirm that new readings appear on the dashboard.',
+                        'command' => 'Check the device connection and its reported equipment state before retrying. Do not assume the command was carried out.',
+                        default => 'Review the alert log and current device readings.',
+                    };
+                    $body = $delivery['message'] . "\n\nAction needed: " . $action
+                        . "\n\nOpen GreenPulse: " . url('dashboard')
+                        . "\n\nSign in with your administrator account to review the alert. This email describes the stored incident; verify current conditions before acting.";
+                    ($send ?? [new Mailer(), 'sendNotification'])($delivery['recipient'], 'GreenPulse | Action needed: ' . $title, $body);
                     DB::query("UPDATE notification_deliveries SET status = 'sent', attempts = attempts + 1, sent_at = UTC_TIMESTAMP(), last_error = NULL WHERE id = ?", [$delivery['id']]);
                     $sent++;
                 } catch (\Throwable $error) {
@@ -57,15 +79,20 @@ final class Notifications
                     $failed++;
                 }
             }
-            return $this->result($failed ? 'warning' : 'ok', $sent, "$sent emails sent; $failed delivery attempts failed.");
+            return $this->result($failed ? 'warning' : 'ok', $sent, "$sent emails sent; $failed delivery attempts failed." . (!$pending ? ' No eligible alerts are due for delivery.' : ' Remaining queued deliveries are processed on the next run.'));
         } finally { DB::query('SELECT RELEASE_LOCK(?)', [$lock]); }
     }
 
     private function detect(array $config): void
     {
         $conditions = [];
-        $alerts = DB::query("SELECT a.*, d.name FROM alerts a JOIN devices d ON d.id = a.device_id WHERE a.status <> 'Resolved' AND a.updated_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? SECOND)", [$config['fresh_seconds']])->get_result()->fetch_all(MYSQLI_ASSOC);
-        foreach ($alerts as $alert) $conditions['alert:' . $alert['id']] = ['abnormal', $alert['device_id'], $alert['name'] . ': ' . $alert['message'], $alert['created_at']];
+        // An unresolved alert must still be delivered after a worker outage or stale telemetry.
+        // Missing sensor updates do not mean the incident has recovered.
+        $alerts = DB::query("SELECT a.*, d.name FROM alerts a JOIN devices d ON d.id = a.device_id WHERE a.status <> 'Resolved' AND a.level IN ('w', 'b')")->get_result()->fetch_all(MYSQLI_ASSOC);
+        foreach ($alerts as $alert) {
+            if (!(new \Config\GreenPulseSensors())->enabled($alert['sensor_key'])) continue;
+            $conditions['alert:' . $alert['id']] = ['abnormal', $alert['device_id'], $alert['name'] . ': ' . $alert['message'] . ' Last alert update: ' . $alert['updated_at'] . ' UTC. Review the dashboard for current readings.', $alert['created_at']];
+        }
         $devices = DB::query('SELECT * FROM devices WHERE api_key_hash IS NOT NULL')->get_result()->fetch_all(MYSQLI_ASSOC);
         foreach ($devices as $device) {
             $last = $device['last_seen_at'] ?? $device['created_at'];

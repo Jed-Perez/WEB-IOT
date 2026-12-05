@@ -3,8 +3,8 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
-use App\Core\{ApiController, AccountSecurity, Database as DB, HttpException, RateLimit, RememberLogin};
-use App\Models\{Activity, Greenhouse};
+use App\Core\{ApiController, AccountSecurity, Database as DB, HttpException, Mailer, Operations, RateLimit, RememberLogin};
+use App\Models\{Activity, Greenhouse, Notifications};
 
 final class SecurityController extends ApiController
 {
@@ -46,7 +46,40 @@ final class SecurityController extends ApiController
     public function operations(): void
     {
         $this->user(admin: true);
-        $this->json(['runs' => DB::query('SELECT * FROM maintenance_runs ORDER BY job')->get_result()->fetch_all(MYSQLI_ASSOC),
-            'deliveries' => DB::query('SELECT d.id, d.recipient, d.status, d.attempts, d.sent_at, d.last_error, i.kind, i.message FROM notification_deliveries d JOIN notification_incidents i ON i.id = d.incident_id ORDER BY d.id DESC LIMIT 50')->get_result()->fetch_all(MYSQLI_ASSOC)]);
+        $this->json((new Operations())->status());
+    }
+
+    public function runOperation(): void
+    {
+        $user = $this->user(admin: true, write: true);
+        $job = $this->input()['job'] ?? null;
+        if (!in_array($job, ['smtp', 'test-email', 'notifications', 'backup'], true)) throw new HttpException(422, 'Choose a valid maintenance action.');
+        RateLimit::hit('operations-' . $job, 'greenhouse', $job === 'notifications' ? 6 : 3, $job === 'backup' ? 3600 : 300);
+        Activity::record((int) $user['id'], 'operations.request', 'maintenance', $job);
+        // Browser jobs use bounded email batches; scheduled CLI runs can process more.
+        @set_time_limit(120);
+        session_write_close();
+        $operations = new Operations();
+        try {
+            $result = match ($job) {
+                'smtp' => $operations->checkMail(),
+                'backup' => $operations->backup(),
+                'notifications' => (new Notifications())->run(batchSize: 3),
+                'test-email' => $this->sendTestEmail($user),
+            };
+        } catch (\Throwable $error) {
+            log_message('error', 'Maintenance action failed (' . $job . '): ' . $error->getMessage());
+            $result = Operations::record($job, 'failed', 'The action failed. Check SMTP settings, database access and server logs before retrying.');
+        }
+        Activity::record((int) $user['id'], 'operations.result', 'maintenance', $job, after: ['status' => $result['status']]);
+        $this->json($result);
+    }
+
+    private function sendTestEmail(array $user): array
+    {
+        // The recipient is the authenticated administrator, never a submitted address.
+        (new Mailer())->sendNotification($user['email'], 'GreenPulse | Email delivery test',
+            'You requested this test from Email & backups. GreenPulse successfully submitted this message using the configured SMTP server.');
+        return Operations::record('test-email', 'ok', 'Test email accepted by SMTP for your account. Check your inbox and spam folder.');
     }
 }

@@ -63,7 +63,7 @@ class CreateGreenPulseSchema extends Migration
                 device_id INT NOT NULL,
                 temperature DECIMAL(7,2) NOT NULL,
                 humidity DECIMAL(7,2) NOT NULL,
-                ph DECIMAL(7,2) NOT NULL,
+                ph DECIMAL(9,6) NOT NULL,
                 tds DECIMAL(9,2) NOT NULL,
                 recorded_at DATETIME NOT NULL,
                 INDEX idx_telemetry_device_time (device_id, recorded_at, id),

@@ -10,6 +10,9 @@ $routes->get('login', 'AuthController::showLogin');
 $routes->post('login', 'AuthController::login');
 $routes->get('register', 'AuthController::showRegistration');
 $routes->post('register', 'AuthController::register');
+$routes->get('verify-email', 'AuthController::showEmailVerification');
+$routes->post('verify-email', 'AuthController::verifyRegistrationEmail');
+$routes->post('resend-verification', 'AuthController::resendRegistrationCode');
 $routes->get('forgot-password', 'AuthController::showForgotPassword');
 $routes->post('forgot-password', 'AuthController::requestPasswordReset');
 $routes->post('verify-reset-otp', 'AuthController::verifyPasswordResetOtp');
@@ -39,4 +42,5 @@ $routes->group('api', static function ($routes) {
     $routes->post('security/logout-all', 'SecurityController::logoutAll');
     $routes->get('activity', 'SecurityController::activity');
     $routes->get('operations', 'SecurityController::operations');
+    $routes->post('operations/run', 'SecurityController::runOperation');
 });

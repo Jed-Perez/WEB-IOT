@@ -18,14 +18,14 @@
             "presentation": { "reveal": "always", "panel": "shared", "clear": true }
         },
         {
-            "label": "ESP32: Upload (COM8)",
+            "label": "ESP32: Upload (COM9)",
             "type": "process",
             "command": "${env:LOCALAPPDATA}/Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe",
             "args": [
                 "upload",
                 "--config-file", "${env:USERPROFILE}/.arduinoIDE/arduino-cli.yaml",
                 "--fqbn", "esp32:esp32:esp32",
-                "--port", "COM8",
+                "--port", "COM9",
                 "--build-path", "${workspaceFolder}/build/arduino-compile",
                 "${workspaceFolder}/firmware/GreenPulse"
             ],
@@ -36,13 +36,13 @@
             "presentation": { "reveal": "always", "panel": "shared" }
         },
         {
-            "label": "ESP32: Serial Monitor (COM8)",
+            "label": "ESP32: Serial Monitor (COM9)",
             "type": "process",
             "command": "${env:LOCALAPPDATA}/Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe",
             "args": [
                 "monitor",
                 "--config-file", "${env:USERPROFILE}/.arduinoIDE/arduino-cli.yaml",
-                "--port", "COM8",
+                "--port", "COM9",
                 "--config", "baudrate=115200",
                 "--timestamp"
             ],

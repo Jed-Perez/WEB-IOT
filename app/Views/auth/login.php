@@ -11,7 +11,7 @@
         </div>
         <div>
             <h1>Know your lettuce is fine before you check the farm.</h1>
-            <p>Live temperature, humidity, pH and TDS from your greenhouse, with cooling fan control from anywhere.</p>
+            <p>Live air and water temperature, humidity, and pH from your greenhouse, with cooling fan control from anywhere.</p>
         </div>
         <div class="chips">
             <span class="chip">Climate <b>monitoring</b></span>
@@ -34,9 +34,7 @@
             <label for="email">Email
                 <input class="form-control" id="email" name="email" type="email" autocomplete="username" required value="<?= e($email) ?>">
             </label>
-            <label for="password">Password
-                <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required>
-            </label>
+            <?= view('partials/password-field', ['id' => 'password', 'label' => 'Password', 'required' => true]) ?>
             <label class="remember-option" for="remember_me">
                 <input id="remember_me" name="remember_me" type="checkbox" value="1" <?= !empty($remember) ? 'checked' : '' ?>>
                 <span>Remember me for 30 days</span>

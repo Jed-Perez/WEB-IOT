@@ -26,6 +26,6 @@ final class GreenPulseNotifications extends BaseCommand
         }
 
         CLI::write(json_encode($result, JSON_THROW_ON_ERROR));
-        return $result['status'] === 'warning' ? 1 : 0;
+        return $result['status'] === 'ok' ? 0 : 1;
     }
 }

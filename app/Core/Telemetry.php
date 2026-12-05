@@ -7,6 +7,8 @@ final class Telemetry
 {
     public static function normalize(array $input): array
     {
+        // Measurements are final device readings. Voltage and calibration
+        // diagnostics are informational and must never be applied to pH here.
         $ranges = ['temperature' => [-40, 85], 'humidity' => [0, 100], 'ph' => [0, 14], 'tds' => [0, 10000],
             'ph_voltage' => [0, 5.2], 'tds_voltage' => [0, 3.3], 'water_temperature' => [0, 50]];
         $values = [];
@@ -48,6 +50,17 @@ final class Telemetry
                 if (!$parsed || $parsed->format('Y-m-d') !== $date) throw new HttpException(422, 'Calibration dates must use YYYY-MM-DD.');
             }
             $result[$key] = ['calibrated' => $probe['calibrated'], 'calibrated_at' => $date];
+            if ($key === 'ph') {
+                foreach (['slope', 'offset', 'voltage_divider'] as $field) {
+                    if (!array_key_exists($field, $probe)) continue;
+                    $value = $probe[$field];
+                    if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value)
+                        || ($field === 'voltage_divider' && $value <= 0) || ($field === 'slope' && $value == 0)) {
+                        throw new HttpException(422, "ph diagnostics $field must be a finite number with a nonzero slope and positive voltage divider.");
+                    }
+                    $result[$key][$field] = $value;
+                }
+            }
         }
         return $result;
     }

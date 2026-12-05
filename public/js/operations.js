@@ -3,7 +3,7 @@
     const $ = (selector) => document.querySelector(selector);
     const api = window.greenPulseApi;
     const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-    const date = (value) => value ? new Date(value.replace(" ", "T") + "Z").toLocaleString() : "--";
+    const date = (value) => value ? `${new Intl.DateTimeFormat('en-PH', { timeZone: 'Asia/Manila', dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(value.replace(' ', 'T') + 'Z'))} PHT` : "--";
     const run = async (work) => { try { await work(); } catch (error) { window.greenPulseMessage(error.message, true); } };
     let confirmation = null, resolveConfirmation = null, rejectConfirmation = null;
     window.greenPulseConfirm = () => {
@@ -58,12 +58,59 @@
         event.target.disabled = true;
         try { await loadActivity(true); } finally { event.target.disabled = !activityNext; }
     }));
-    window.greenPulseOperations = () => run(async () => {
+    let operationsBusy = false, operationsLoading = false, operationsState = null;
+    const operationNames = { smtp: 'SMTP connection', 'test-email': 'Test email', notifications: 'Alert emails', backup: 'Database backup' };
+    function operationButtons() {
+        document.querySelectorAll('[data-operation]').forEach((button) => {
+            const email = operationsState?.email;
+            const ready = button.dataset.operation === 'backup' ? operationsState?.backup.writable
+                : button.dataset.operation === 'notifications' ? email?.configured && email.enabled && email.recipient_count > 0 : email?.configured;
+            button.disabled = operationsBusy || operationsLoading || !ready;
+        });
+        $('#refresh-operations').disabled = operationsBusy || operationsLoading;
+        $('#operations-panel').setAttribute('aria-busy', String(operationsBusy || operationsLoading));
+    }
+    function operationFeedback(text, failed = false) {
+        const box = $('#operations-feedback');
+        box.textContent = text;
+        box.classList.toggle('hide', !text);
+        box.classList.toggle('err', failed);
+    }
+    async function loadOperations() {
+        if (operationsLoading) return;
+        operationsLoading = true;
+        operationButtons();
+        try {
         const result = await api("operations");
-        $("#maintenance-status").innerHTML = result.runs.map((job) => `<p><strong>${escape(job.job)}: ${escape(job.status)}</strong><br>${escape(date(job.last_run_at))} · ${escape(job.detail)}</p>`).join("") || '<p>No maintenance runs recorded yet.</p>';
+        operationsState = result;
+        const email = result.email;
+        $('#email-readiness').textContent = `${email.configured ? 'SMTP settings present (use Check SMTP to verify)' : 'SMTP settings incomplete'} · Alert emails ${email.enabled ? 'enabled' : 'disabled'} · ${email.recipient_count} recipients (${email.recipient_source}).`;
+        $('#backup-readiness').textContent = `${result.backup.writable ? 'Backup folder is writable' : 'Backup folder is not writable'} · ${result.backup.count} saved backups · Keeps the latest ${result.backup.keep}.`;
+        $("#maintenance-status").innerHTML = result.runs.map((job) => `<div class="maintenance-run"><strong>${escape(operationNames[job.job] || job.job)} <span class="tag ${job.status === 'ok' ? '' : 'warn'}">${escape(job.status)}</span></strong><span class="sub">${escape(date(job.last_run_at))}</span><p class="sub">${escape(job.detail)}</p></div>`).join("") || '<p>No maintenance runs recorded yet. Choose an action above to get started.</p>';
+        $('#backup-rows').innerHTML = result.backup.files.map((file) => `<tr><td>${escape(file.name)}</td><td>${escape(date(file.created_at))}</td><td>${(file.bytes / 1024).toFixed(1)} KB</td><td>${file.checksum_present ? 'Present' : 'Missing'}</td></tr>`).join('') || '<tr><td colspan="4">No saved backups. Create your first verified backup above.</td></tr>';
         $("#delivery-rows").innerHTML = result.deliveries.map((item) => `<tr><td>${escape(item.recipient)}</td><td>${escape(item.kind)}: ${escape(item.message)}</td><td>${escape(item.status)}${item.last_error ? `<br>${escape(item.last_error)}` : ""}</td><td>${Number(item.attempts)}</td><td>${escape(date(item.sent_at))}</td></tr>`).join("") || '<tr><td colspan="5">No email deliveries queued.</td></tr>';
-    });
+        } catch (error) {
+            operationsState = null;
+            operationFeedback(`Could not load current status: ${error.message}`, true);
+            throw error;
+        } finally { operationsLoading = false; operationButtons(); }
+    }
+    window.greenPulseOperations = () => run(loadOperations);
     $("#refresh-operations")?.addEventListener("click", window.greenPulseOperations);
+    $('#operations-panel')?.addEventListener('click', async (event) => {
+        const button = event.target.closest('[data-operation]');
+        if (!button || button.disabled || operationsBusy) return;
+        operationsBusy = true; operationButtons();
+        const job = button.dataset.operation;
+        operationFeedback(`${operationNames[job]} is running…`);
+        try {
+            const result = await api('operations/run', { job });
+            operationFeedback(result.detail, ['failed', 'warning', 'waiting'].includes(result.status));
+            await loadOperations();
+        } catch (error) {
+            operationFeedback(`Could not confirm completion: ${error.message} Refresh status before retrying.`, true);
+        } finally { operationsBusy = false; operationButtons(); }
+    });
 
     const manilaDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" });
     $("#report-to").value = manilaDate.format(new Date());
@@ -79,7 +126,7 @@
     }
     const duration = (seconds) => `${(Number(seconds) / 60).toFixed(1)} min`;
     const numeric = (value) => value === null ? "--" : Number(value).toFixed(2);
-    const sensorNames = { temperature: "Air temperature (°C)", humidity: "Humidity (%)", ph: "pH", tds: "TDS (ppm)", water_temperature: "Water temperature (°C)" };
+    const sensorNames = { temperature: "Air temperature (°C)", humidity: "Humidity (%)", ph: "pH", water_temperature: "Water temperature (°C)" };
     let reportRequest = 0;
     async function loadReport() {
         const request = ++reportRequest;

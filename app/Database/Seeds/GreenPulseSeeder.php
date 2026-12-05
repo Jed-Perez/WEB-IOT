@@ -15,7 +15,6 @@ class GreenPulseSeeder extends Seeder
                 ('temperature', 'Temperature', 'C', 10, 40, 18, 24, 1, 1),
                 ('humidity', 'Humidity', '%', 30, 100, 50, 70, 0, 2),
                 ('ph', 'pH level', '', 4, 9, 5.5, 6.5, 1, 3),
-                ('tds', 'TDS', 'ppm', 0, 1500, 560, 840, 0, 4),
                 ('water_temperature', 'Water temperature', 'C', 0, 50, 18, 24, 1, 5)
              ON DUPLICATE KEY UPDATE sensor_key = VALUES(sensor_key)"
         );

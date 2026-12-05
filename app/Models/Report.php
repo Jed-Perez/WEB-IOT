@@ -7,7 +7,7 @@ use App\Core\Database as DB;
 
 final class Report
 {
-    private const SENSORS = ['temperature', 'humidity', 'ph', 'tds', 'water_temperature'];
+    private const SENSORS = ['temperature', 'humidity', 'ph', 'water_temperature'];
     private const HOLD_SECONDS = 120;
 
     private static function day(int $time): string
@@ -31,15 +31,16 @@ final class Report
         (new Greenhouse())->device($deviceId);
         $start = strtotime($from); $end = min(time(), strtotime($to));
         $actuators = DB::query('SELECT id, name FROM actuators WHERE device_id = ? ORDER BY id', [$deviceId])->get_result()->fetch_all(MYSQLI_ASSOC);
+        $activeSensors = self::SENSORS;
         $days = [];
-        self::segments($start, $end, function ($day, $seconds) use (&$days, $actuators) {
+        self::segments($start, $end, function ($day, $seconds) use (&$days, $actuators, $activeSensors) {
             $sensors = [];
-            foreach (self::SENSORS as $key) $sensors[$key] = ['count' => 0, 'sum' => 0.0, 'average' => null, 'min' => null, 'max' => null, 'outside_seconds' => 0, 'observed_seconds' => 0];
+            foreach ($activeSensors as $key) $sensors[$key] = ['count' => 0, 'sum' => 0.0, 'average' => null, 'min' => null, 'max' => null, 'outside_seconds' => 0, 'observed_seconds' => 0];
             $runtime = [];
             foreach ($actuators as $item) $runtime[$item['id']] = ['name' => $item['name'], 'on_seconds' => 0, 'observed_seconds' => 0];
             $days[$day] = ['date' => $day, 'period_seconds' => $seconds, 'sensors' => $sensors, 'actuators' => $runtime];
         });
-        foreach (self::SENSORS as $key) {
+        foreach ($activeSensors as $key) {
             // Column name comes only from the fixed allowlist above.
             $statement = DB::query("SELECT t.recorded_at, t.next_at, t.reading, r.outside_range FROM
                 (SELECT id, recorded_at, $key AS reading, LEAD(recorded_at) OVER (ORDER BY recorded_at, id) next_at

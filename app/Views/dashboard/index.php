@@ -1,4 +1,4 @@
-<section id="app">
+<section id="app" class="<?= $isAdmin ? 'admin-workspace' : 'staff-workspace' ?>">
     <script>
         window.greenPulse = <?= json_encode(['baseUrl' => url('api'), 'csrf' => $csrfToken, 'userId' => (int) $user['id'], 'isAdmin' => $isAdmin], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
     </script>
@@ -46,7 +46,7 @@
         <div class="top">
             <div>
                 <button class="mobile-menu" type="button" id="mobile-menu" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
-                <span class="eyebrow">GreenPulse workspace</span>
+                <span class="eyebrow"><?= $isAdmin ? 'GreenPulse workspace' : 'Staff workspace' ?></span>
                 <h2 id="title">Greenhouse A</h2>
                 <span class="live"><span class="dot"></span><span id="upd">Loading readings...</span></span>
             </div>
@@ -60,16 +60,23 @@
                 <button class="btn btn-outline-success btn-sm theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode">Dark mode</button>
             </div>
         </div>
-        <p class="demo-note dashboard-part" role="status">Readings are stored when your device sends telemetry. Commands remain pending until the device acknowledges them.</p>
+        <p class="demo-note dashboard-part" role="status"><?= $isAdmin ? 'Readings are stored when your device sends telemetry. Commands remain pending until the device acknowledges them.' : 'Your daily greenhouse check: review the readings, follow up on alerts, and check the cooling fan.' ?></p>
         <p id="api-message" class="notice hide" role="status" aria-live="polite"></p>
         <?php if ($notice !== ''): ?><p class="notice dashboard-notice" role="status"><?= e($notice) ?></p><?php endif; ?>
 
         <section class="dashboard-part" aria-label="Environmental monitoring">
             <div class="section-heading">
-                <div><h3>Environmental monitoring</h3><p class="sub">Lettuce growing ranges · Greenhouse A</p></div>
+                <div><h3><?= $isAdmin ? 'Environmental monitoring' : 'Air & climate' ?></h3><p class="sub">Current readings and lettuce growing targets · Greenhouse A</p></div>
                 <span class="tag warn" id="device-status">Waiting for device</span>
             </div>
             <div class="row g-3" id="gauges"></div>
+        </section>
+
+        <section class="dashboard-part water-monitoring" aria-labelledby="water-monitoring-heading">
+            <div class="section-heading">
+                <div><h3 id="water-monitoring-heading">Water monitoring</h3><p class="sub">pH and reservoir temperature</p></div>
+            </div>
+            <div class="row g-3" id="water-chemistry"><p class="sub">Waiting for sensor readings...</p></div>
         </section>
 
         <section class="dashboard-part dashboard-shortcuts" aria-label="Explore your greenhouse">
@@ -85,13 +92,12 @@
                 <span class="shortcut-icon"><?= view('partials/icon', ['name' => 'controls']) ?></span>
                 <span><strong>Actuator control</strong><small>Check cooling fan status and manage its mode.</small></span><span aria-hidden="true">&rarr;</span>
             </button>
-        </section>
-
-        <section class="dashboard-part" aria-labelledby="water-chemistry-heading">
-            <div class="section-heading">
-                <div><h3 id="water-chemistry-heading">Water chemistry</h3><p class="sub">Understand your pH and TDS sensor readings</p></div>
-            </div>
-            <div class="row g-3" id="water-chemistry"><p class="sub">Waiting for sensor readings...</p></div>
+            <?php if (!$isAdmin): ?>
+            <button type="button" class="dashboard-shortcut" data-v="reports">
+                <span class="shortcut-icon"><?= view('partials/icon', ['name' => 'chart']) ?></span>
+                <span><strong>Daily reports</strong><small>Review daily summaries and download a report.</small></span>
+            </button>
+            <?php endif; ?>
         </section>
 
         <section class="dashboard-part hide" data-views="history" aria-label="Historical telemetry">
@@ -101,7 +107,9 @@
                         <div><h3>Historical telemetry</h3><p class="sub" id="history-status">Stored readings by sensor</p></div>
                         <div class="chart-controls">
                             <div class="seg" id="sensor-select" aria-label="Select chart sensor">
-                                <button class="on" type="button" data-sensor="Temperature">Air temp</button><button type="button" data-sensor="Humidity">Humidity</button><button type="button" data-sensor="pH level">pH</button><button type="button" data-sensor="TDS">TDS</button><button type="button" data-sensor="Water temperature">Water temp</button>
+                                <?php foreach ($thresholds as $index => $sensor): ?>
+                                <button class="<?= $index === 0 ? 'on' : '' ?>" type="button" data-sensor="<?= e($sensor['name']) ?>" data-key="<?= e($sensor['key']) ?>" aria-pressed="<?= $index === 0 ? 'true' : 'false' ?>"><?= e(['temperature' => 'Air temp', 'humidity' => 'Humidity', 'ph' => 'pH', 'water_temperature' => 'Water temp'][$sensor['key']]) ?></button>
+                                <?php endforeach; ?>
                             </div>
                             <div class="seg" id="rng" aria-label="Chart time range"><button class="on" type="button" data-h="24">24 h</button><button type="button" data-h="168">7 d</button><button type="button" data-h="720">30 d</button></div>
                             <label class="date-range">From <input id="chart-date-from" type="date" aria-label="Start date"></label>
@@ -109,10 +117,23 @@
                             <button class="btn btn-outline-success btn-sm" id="export-chart" type="button">Export CSV</button>
                         </div>
                     </div>
-                    <svg class="chart" id="chart" viewBox="0 0 640 260" role="img" aria-label="Sensor readings over time"></svg>
+                    <div class="trend-summary" id="trend-summary" aria-label="Selected range statistics"></div>
+                    <div class="chart-tools">
+                        <label><input id="chart-target" type="checkbox" checked> Show growing target</label>
+                        <label><input id="chart-autoscale" type="checkbox"> Focus on variation</label>
+                        <button class="btn btn-outline-success btn-sm" id="history-live" type="button" aria-pressed="true">Live history: on</button>
+                        <button class="btn btn-outline-success btn-sm" id="refresh-history" type="button">Refresh now</button>
+                    </div>
+                    <svg class="chart" id="chart" viewBox="0 0 640 260" role="img" aria-label="Sensor readings over time" aria-describedby="chart-help"></svg>
+                    <p class="sub" id="chart-help">Move across the chart to inspect a sample. Tap or click to pin it. Use the slider or arrow keys to explore.</p>
+                    <div class="chart-inspector">
+                        <div id="chart-inspection" role="status" aria-live="polite">Choose a point to see its details.</div>
+                        <label class="sample-scrubber" for="chart-scrubber">Explore samples<input id="chart-scrubber" type="range" min="0" max="0" value="0" disabled></label>
+                        <button class="text-btn" id="chart-unpin" type="button" disabled>Unpin sample</button>
+                    </div>
                     <div class="leg"><span id="chart-legend"><i style="background:#2F6B3A"></i>Temperature (&deg;C)</span></div>
                     <div class="history-table-heading"><h4>Recorded readings</h4><p class="sub">Latest 100 raw readings. The chart above summarizes the full range; CSV includes every reading. The range column shows your current target.</p></div>
-                    <div class="wrap"><table><thead><tr><th>Date &amp; time</th><th>Sensor</th><th>Reading</th><th>Range</th></tr></thead><tbody id="history-rows"></tbody></table></div>
+                    <div class="wrap record-table" role="region" aria-label="Recorded readings" tabindex="0"><table><thead><tr><th>Date &amp; time</th><th>Sensor</th><th>Reading</th><th>Range</th></tr></thead><tbody id="history-rows"></tbody></table></div>
                     <button class="btn btn-outline-success btn-sm" id="export-history" type="button">Export readings CSV</button>
                 </div>
             </div>
@@ -123,6 +144,7 @@
                 <div class="card h-100" id="actuators">
                     <h3>Actuator control</h3>
                     <p class="sub">Monitor your cooling fan and switch between automatic and manual control.</p>
+                    <p class="sub">ON / OFF is the controller-reported relay output. Fan rotation is not monitored; check the physical fan to confirm it is running.</p>
                     <p class="sub">With firmware v3, automatic cooling continues offline using the last thresholds received since startup. A missing or stale air-temperature reading stops the fan. Dashboard state is unknown until the device reports again.</p>
                     <div class="act" id="act"></div>
                 </div>
@@ -146,7 +168,7 @@
                 <div><h3>Admin management</h3><p class="sub">Manage farm accounts and access roles.</p></div>
                 <button class="btn btn-success small-btn" id="add-user" type="button">Add user</button>
             </div>
-            <p class="sub">Changes are saved to the database. At least one administrator must remain.</p>
+            <p class="sub">New registrations appear here after email verification. Click Approve for a Pending account to allow sign-in. At least one administrator must remain.</p>
             <div class="wrap">
                 <table>
                     <thead><tr><th>Name</th><th>Email</th><th>Access</th><th>Status</th><th>Actions</th></tr></thead>
@@ -170,7 +192,7 @@
 
         <section class="card hide view-panel" id="settings-panel" aria-labelledby="settings-heading">
             <h3 id="settings-heading">Settings</h3>
-            <p class="sub">Manage greenhouse sensor thresholds and appearance.</p>
+            <p class="sub"><?= $isAdmin ? 'Manage greenhouse sensor thresholds and appearance.' : 'View the growing targets set by your administrator and choose your display theme.' ?></p>
             <?php if ($isAdmin): ?>
             <form class="threshold-form" method="post" action="<?= e(url('dashboard/thresholds')) ?>">
                 <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
@@ -183,7 +205,14 @@
                 <?php endforeach; ?>
                 <button class="btn btn-success small-btn" type="submit">Save thresholds</button>
             </form>
-            <?php else: ?><p class="sub">Threshold editing is available to administrators only.</p><?php endif; ?>
+            <?php else: ?>
+            <div class="staff-targets">
+                <?php foreach ($thresholds as $sensor): ?>
+                <div><strong><?= e($sensor['name']) ?></strong><span><?= e($sensor['low']) ?>–<?= e($sensor['high']) ?> <?= e($sensor['unit']) ?></span></div>
+                <?php endforeach; ?>
+            </div>
+            <p class="sub">Contact your administrator if a growing target needs to change.</p>
+            <?php endif; ?>
             <?php if ($isAdmin): ?><?= view('dashboard/calibration') ?><?php endif; ?>
             <div class="settings-option">
                 <div><strong>Appearance</strong><p class="sub">Switch between light and dark mode.</p></div>
@@ -207,23 +236,36 @@
                 <button class="btn btn-outline-success btn-sm" id="export-summary" type="button">Export summary CSV</button>
             </form>
             <p class="sub" id="summary-method">Daily averages and estimated durations. Dates use Asia/Manila.</p>
-            <div class="wrap"><table><thead><tr><th>Day</th><th>Sensor</th><th>Samples</th><th>Average</th><th>Min / max</th><th>Outside ideal</th><th>Unknown time</th></tr></thead><tbody id="daily-sensors"></tbody></table></div>
-            <h4>Actuator runtime</h4><div class="wrap"><table><thead><tr><th>Day</th><th>Actuator</th><th>Estimated ON time</th><th>Unknown time</th></tr></thead><tbody id="daily-runtime"></tbody></table></div>
+            <div class="wrap record-table" role="region" aria-label="Daily sensor report" tabindex="0"><table><thead><tr><th>Day</th><th>Sensor</th><th>Samples</th><th>Average</th><th>Min / max</th><th>Outside ideal</th><th>Unknown time</th></tr></thead><tbody id="daily-sensors"></tbody></table></div>
+            <h4>Actuator runtime</h4><div class="wrap record-table" role="region" aria-label="Actuator runtime report" tabindex="0"><table><thead><tr><th>Day</th><th>Actuator</th><th>Estimated ON time</th><th>Unknown time</th></tr></thead><tbody id="daily-runtime"></tbody></table></div>
         </section>
         <?php if ($isAdmin): ?>
         <section class="card hide view-panel" id="activity-panel"><h3>Activity log</h3><p class="sub">Account, threshold, device key, and actuator changes. Passwords and keys are never recorded here.</p>
-            <div class="wrap"><table><thead><tr><th>Date &amp; time</th><th>Who</th><th>Action</th><th>Record</th><th>Changes</th></tr></thead><tbody id="activity-rows"></tbody></table></div>
+            <div class="wrap record-table" role="region" aria-label="Activity log" tabindex="0"><table><thead><tr><th>Date &amp; time</th><th>Who</th><th>Action</th><th>Record</th><th>Changes</th></tr></thead><tbody id="activity-rows"></tbody></table></div>
             <button id="activity-more" class="btn btn-outline-success btn-sm" type="button">Load older activity</button>
         </section>
-        <section class="card hide view-panel" id="operations-panel"><h3>Email &amp; backups</h3><p class="sub">Status of scheduled notification processing and verified database backups.</p>
-            <button id="refresh-operations" class="btn btn-outline-success btn-sm" type="button">Refresh status</button>
-            <div id="maintenance-status" aria-live="polite"></div>
+        <section class="card hide view-panel" id="operations-panel"><div class="ch"><div><h3>Email &amp; backups</h3><p class="sub">Check email delivery, process greenhouse alerts, and protect your stored readings.</p></div><button id="refresh-operations" class="btn btn-outline-success btn-sm" type="button">Refresh status</button></div>
+            <div class="operations-grid">
+                <article class="operations-card"><h4>Email notifications</h4><p id="email-readiness" class="sub">Loading email configuration…</p>
+                    <div class="operations-actions"><button class="btn btn-outline-success btn-sm" type="button" data-operation="smtp" disabled>Check SMTP</button><button class="btn btn-outline-success btn-sm" type="button" data-operation="test-email" disabled>Send me a test email</button><button class="btn btn-success btn-sm" type="button" data-operation="notifications" disabled>Process alert emails</button></div>
+                    <p class="sub">Check SMTP tests the connection without sending mail. Test emails go to your signed-in account. Processing alerts sends eligible notifications to the configured recipients.</p>
+                </article>
+                <article class="operations-card"><h4>Database backups</h4><p id="backup-readiness" class="sub">Loading backup status…</p>
+                    <div class="operations-actions"><button class="btn btn-success btn-sm" type="button" data-operation="backup" disabled>Create verified backup</button></div>
+                    <p class="sub">Creates a compressed backup and checks it by restoring into a temporary database. Your live data stays in place.</p>
+                </article>
+            </div>
+            <p id="operations-feedback" class="notice hide" role="status" aria-live="polite"></p>
+            <p class="sub">Alert emails go to active administrators automatically when the server notification task is running. Check its last run below. These buttons run once; automatic backups need a separate schedule.</p>
+            <h4>Last maintenance runs</h4><div id="maintenance-status" aria-live="polite"></div>
+            <h4>Saved backups</h4><div class="wrap"><table><thead><tr><th>Backup file</th><th>Created (PHT)</th><th>Size</th><th>Checksum</th></tr></thead><tbody id="backup-rows"></tbody></table></div>
             <h4>Recent email deliveries</h4><div class="wrap"><table><thead><tr><th>Recipient</th><th>Event</th><th>Status</th><th>Attempts</th><th>Sent</th></tr></thead><tbody id="delivery-rows"></tbody></table></div>
         </section>
         <?php endif; ?>
     </main>
 </section>
 <div class="notification-popover hide" id="notification-popover" role="status"></div>
+<?php if ($isAdmin): ?>
 <dialog id="user-dialog">
     <form id="user-form" method="dialog">
         <h2 id="user-dialog-title">Add user</h2>
@@ -231,7 +273,7 @@
         <label for="user-email">Email<input class="form-control" id="user-email" name="email" type="email" required></label>
         <label for="user-role">Role<select class="form-select" id="user-role"><option>Farm Staff</option><option>Administrator</option></select></label>
         <label for="user-status">Account status<select class="form-select" id="user-status"><option>Active</option><option>Pending</option><option>Suspended</option><option>Rejected</option></select></label>
-        <label for="user-password">Password (leave blank to keep existing)<input class="form-control" id="user-password" type="password" minlength="8" maxlength="72" autocomplete="new-password"></label>
+        <?= view('partials/password-field', ['id' => 'user-password', 'label' => 'Password (leave blank to keep existing)', 'autocomplete' => 'new-password', 'minlength' => 8, 'required' => false]) ?>
         <p id="user-error" role="alert"></p>
         <div class="dialog-actions">
             <button class="btn btn-outline-secondary" id="cancel-user" type="button">Cancel</button>
@@ -239,10 +281,11 @@
         </div>
     </form>
 </dialog>
+<?php endif; ?>
 <dialog id="confirm-password-dialog">
     <form id="confirm-password-form" method="dialog">
         <h2>Confirm your password</h2><p class="sub">Required for account security and administrator changes. Confirmation lasts five minutes.</p>
-        <label for="confirm-password-input">Your current password<input id="confirm-password-input" type="password" class="form-control" autocomplete="current-password" required></label>
+        <?= view('partials/password-field', ['id' => 'confirm-password-input', 'label' => 'Your current password', 'autocomplete' => 'current-password', 'required' => true, 'minlength' => null]) ?>
         <p id="confirm-password-error" role="alert"></p>
         <div class="dialog-actions"><button class="btn btn-outline-secondary" id="cancel-confirm-password" type="button">Cancel</button><button class="btn btn-success" type="submit">Confirm</button></div>
     </form>

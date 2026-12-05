@@ -52,26 +52,47 @@ final class Greenhouse
     {
         $device = $this->device($deviceId);
         $latest = DB::query('SELECT * FROM telemetry WHERE device_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1', [$deviceId])->get_result()->fetch_assoc();
+        $serverTime = DB::query('SELECT UTC_TIMESTAMP() AS server_time')->get_result()->fetch_assoc()['server_time'];
         $stats = DB::query('SELECT MIN(temperature) temperature_min, MAX(temperature) temperature_max,
             MIN(humidity) humidity_min, MAX(humidity) humidity_max, MIN(ph) ph_min, MAX(ph) ph_max,
-            MIN(tds) tds_min, MAX(tds) tds_max, MIN(water_temperature) water_temperature_min, MAX(water_temperature) water_temperature_max
+            MIN(water_temperature) water_temperature_min, MAX(water_temperature) water_temperature_max
             FROM telemetry WHERE device_id = ? AND recorded_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)', [$deviceId])->get_result()->fetch_assoc();
-        $diagnostics = json_decode($latest['diagnostics'] ?? 'null', true) ?? [];
         $sensors = (new SensorThreshold())->all();
         foreach ($sensors as &$sensor) {
             $key = $sensor['key'];
-            $sensor['value'] = isset($latest[$key]) ? (float) $latest[$key] : null;
-            $sensor['rawVoltage'] = isset($latest[$key . '_voltage']) ? (float) $latest[$key . '_voltage'] : null;
-            $sensor['recorded_at'] = $latest['recorded_at'] ?? null;
+            if ($key === 'ph') {
+                $reading = DB::query('SELECT ph AS value, ph_voltage, diagnostics, recorded_at FROM telemetry
+                    WHERE device_id = ? AND ph IS NOT NULL ORDER BY recorded_at DESC, id DESC LIMIT 1', [$deviceId])->get_result()->fetch_assoc();
+                $voltage = DB::query('SELECT ph_voltage, recorded_at FROM telemetry
+                    WHERE device_id = ? AND ph_voltage IS NOT NULL ORDER BY recorded_at DESC, id DESC LIMIT 1', [$deviceId])->get_result()->fetch_assoc();
+                if (!$reading) {
+                    $reading = DB::query('SELECT ph AS value, ph_voltage, diagnostics, recorded_at FROM telemetry
+                        WHERE device_id = ? AND (ph_voltage IS NOT NULL OR diagnostics IS NOT NULL) ORDER BY recorded_at DESC, id DESC LIMIT 1', [$deviceId])->get_result()->fetch_assoc();
+                }
+            } else {
+                $column = ['temperature' => 'temperature', 'humidity' => 'humidity', 'water_temperature' => 'water_temperature'][$key];
+                $reading = DB::query("SELECT $column AS value, recorded_at FROM telemetry
+                    WHERE device_id = ? AND $column IS NOT NULL ORDER BY recorded_at DESC, id DESC LIMIT 1", [$deviceId])->get_result()->fetch_assoc();
+                $voltage = null;
+            }
+            $diagnostics = json_decode($reading['diagnostics'] ?? 'null', true) ?? [];
+            $sensor['value'] = isset($reading['value']) ? (float) $reading['value'] : null;
+            $sensor['rawVoltage'] = isset($voltage['ph_voltage']) ? (float) $voltage['ph_voltage'] : (isset($reading['ph_voltage']) ? (float) $reading['ph_voltage'] : null);
+            $sensor['rawVoltageRecordedAt'] = $voltage['recorded_at'] ?? $reading['recorded_at'] ?? null;
+            $sensor['recorded_at'] = $reading['recorded_at'] ?? null;
             $sensor['calibrated'] = $diagnostics[$key]['calibrated'] ?? null;
             $sensor['calibrated_at'] = $diagnostics[$key]['calibrated_at'] ?? null;
+            // Report only the metadata in this sample; never infer calibration
+            // from a missing reading or use it to convert stored measurements.
+            $sensor['calibration'] = $diagnostics[$key] ?? null;
             $sensor['minDay'] = $stats[$key . '_min'] !== null ? (float) $stats[$key . '_min'] : null;
             $sensor['maxDay'] = $stats[$key . '_max'] !== null ? (float) $stats[$key . '_max'] : null;
         }
         unset($sensor);
-        $alerts = DB::query('SELECT a.*, d.name AS device FROM alerts a JOIN devices d ON d.id = a.device_id WHERE a.device_id = ? ORDER BY a.id DESC LIMIT 200', [$deviceId])->get_result()->fetch_all(MYSQLI_ASSOC);
-        $unread = DB::query("SELECT COUNT(*) total FROM alerts WHERE device_id = ? AND status = 'Active'", [$deviceId])->get_result()->fetch_assoc()['total'];
-        $actuators = DB::query('SELECT a.*, c.status command_status, c.desired_on, c.mode requested_mode, c.expires_at command_expires_at
+        $sensorFilter = (new \Config\GreenPulseSensors())->enabled('tds') ? '' : " AND sensor_key <> 'tds'";
+        $alerts = DB::query('SELECT a.*, d.name AS device FROM alerts a JOIN devices d ON d.id = a.device_id WHERE a.device_id = ?' . $sensorFilter . ' ORDER BY a.id DESC LIMIT 200', [$deviceId])->get_result()->fetch_all(MYSQLI_ASSOC);
+        $unread = DB::query("SELECT COUNT(*) total FROM alerts WHERE device_id = ? AND status = 'Active'" . $sensorFilter, [$deviceId])->get_result()->fetch_assoc()['total'];
+        $actuators = DB::query('SELECT a.*, c.id command_id, c.status command_status, c.desired_on, c.mode requested_mode, c.expires_at command_expires_at
             FROM actuators a LEFT JOIN actuator_commands c ON c.id = (SELECT MAX(id) FROM actuator_commands WHERE actuator_id = a.id)
             WHERE a.device_id = ? ORDER BY a.id', [$deviceId])->get_result()->fetch_all(MYSQLI_ASSOC);
         foreach ($actuators as &$actuator) {
@@ -80,7 +101,7 @@ final class Greenhouse
         unset($actuator);
         return ['device' => $device, 'sensors' => $sensors, 'recorded_at' => $latest['recorded_at'] ?? null,
             'alerts' => $alerts, 'unread_count' => (int) $unread, 'actuators' => $actuators,
-            'sensor_settings' => (new \Config\GreenPulseSensors())->settings(), 'server_time' => gmdate('Y-m-d H:i:s')];
+            'sensor_settings' => (new \Config\GreenPulseSensors())->settings(), 'server_time' => $serverTime];
     }
 
     public function record(int $deviceId, array $values): int
@@ -109,7 +130,12 @@ final class Greenhouse
     public function history(int $deviceId, string $from, string $to, int $limit = 1001): array
     {
         $this->device($deviceId);
-        return DB::query('SELECT id, recorded_at, temperature, humidity, ph, tds, ph_voltage, tds_voltage, water_temperature FROM telemetry WHERE device_id = ? AND recorded_at >= ? AND recorded_at < ? ORDER BY recorded_at DESC, id DESC LIMIT ?', [$deviceId, $from, $to, $limit])->get_result()->fetch_all(MYSQLI_ASSOC);
+        $rows = DB::query('SELECT id, recorded_at, temperature, humidity, ph, tds, ph_voltage, tds_voltage, water_temperature, diagnostics FROM telemetry WHERE device_id = ? AND recorded_at >= ? AND recorded_at < ? ORDER BY recorded_at DESC, id DESC LIMIT ?', [$deviceId, $from, $to, $limit])->get_result()->fetch_all(MYSQLI_ASSOC);
+        foreach ($rows as &$row) {
+            $row['diagnostics'] = $row['diagnostics'] === null ? null : json_decode($row['diagnostics'], true, 512, JSON_THROW_ON_ERROR);
+        }
+        unset($row);
+        return $rows;
     }
 
     public function chartHistory(int $deviceId, string $from, string $to): array
@@ -118,7 +144,7 @@ final class Greenhouse
         $start = strtotime($from); $end = strtotime($to);
         $span = $end - $start;
         $seconds = $span <= 86401 ? 300 : ($span <= 8 * 86400 ? 3600 : 86400);
-        $fields = ['temperature', 'humidity', 'ph', 'tds', 'water_temperature'];
+        $fields = ['temperature', 'humidity', 'ph', 'water_temperature'];
         $aggregates = [];
         foreach ($fields as $field) {
             $aggregates[] = "AVG($field) $field, MIN($field) {$field}_min, MAX($field) {$field}_max, COUNT($field) {$field}_count";

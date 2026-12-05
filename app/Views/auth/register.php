@@ -23,7 +23,7 @@
             <input type="hidden" name="csrf_token" value="<?= e(csrf_token()) ?>">
             <button class="btn btn-light btn-sm theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode">Dark mode</button>
             <h2>Create account</h2>
-            <p class="sub">Create your account. An administrator must approve new staff accounts before sign-in.</p>
+            <p class="sub">Verify your email with a 6-digit code to create your account. An administrator must also approve new staff accounts before sign-in.</p>
 
             <?php if ($error !== ''): ?>
                 <div class="err" role="alert"><?= e($error) ?></div>
@@ -35,10 +35,8 @@
             <label for="email">Email
                 <input class="form-control" id="email" name="email" type="email" autocomplete="email" required value="<?= e($email) ?>">
             </label>
-            <label for="password">Password (minimum 8 characters)
-                <input class="form-control" id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-            </label>
-            <button class="btn btn-success w-100" type="submit">Create account</button>
+            <?= view('partials/password-field', ['id' => 'password', 'label' => 'Password (minimum 8 characters)', 'autocomplete' => 'new-password', 'minlength' => 8, 'required' => true]) ?>
+            <button class="btn btn-success w-100" type="submit">Send verification code</button>
             <p class="auth-link">Already registered? <a href="<?= e(url('login')) ?>">Sign in</a></p>
         </form>
     </div>

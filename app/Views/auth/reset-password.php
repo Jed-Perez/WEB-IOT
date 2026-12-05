@@ -29,12 +29,8 @@
 
             <?php if ($valid): ?>
                 <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
-                <label for="password">New password (minimum 8 characters)
-                    <input class="form-control" id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-                </label>
-                <label for="password_confirmation">Confirm new password
-                    <input class="form-control" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" minlength="8" required>
-                </label>
+                <?= view('partials/password-field', ['id' => 'password', 'label' => 'New password (minimum 8 characters)', 'autocomplete' => 'new-password', 'minlength' => 8, 'required' => true]) ?>
+                <?= view('partials/password-field', ['id' => 'password_confirmation', 'label' => 'Confirm new password', 'autocomplete' => 'new-password', 'minlength' => 8, 'required' => true]) ?>
                 <button class="btn btn-success w-100" type="submit">Update password</button>
             <?php else: ?>
                 <p class="sub">Your reset code has expired. Request a new one to continue.</p>

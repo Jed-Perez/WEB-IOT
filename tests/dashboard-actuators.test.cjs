@@ -67,3 +67,79 @@ test('automatic, stale and disconnected states do not enable manual switching', 
     assert.equal(context.actuatorControl(item, now).disabled, true);
     assert.equal(context.actuatorControl(item, now).reason, 'Dashboard connection unavailable.');
 });
+
+function commandFeedback(overrides = {}, banner = 'Command queued; waiting for the device.') {
+    const item = { ...fixture, command_id: '24', command_status: 'pending', ...overrides };
+    const box = { textContent: banner };
+    const messages = [];
+    const context = {
+        queuedCommand: { actuatorId: 1, id: 24, message: 'Command queued; waiting for the device.' },
+        snapshot: { actuators: [item] },
+        $: () => box,
+        message: (text, error = false) => { box.textContent = text; messages.push({ text, error }); },
+    };
+    vm.createContext(context);
+    vm.runInContext(source.slice(source.indexOf('    function updateCommandFeedback()'), source.indexOf('    async function refresh(')), context);
+    return { context, item, box, messages };
+}
+
+test('queued banner changes only when the submitted command is acknowledged', () => {
+    const { context, item, messages, box } = commandFeedback({ command_id: '23', command_status: 'acknowledged', name: 'Cooling fan' });
+    context.updateCommandFeedback();
+    assert.equal(messages.length, 0, 'An older dashboard response must not confirm the new command.');
+    item.command_id = '24';
+    item.command_status = 'pending';
+    context.updateCommandFeedback();
+    assert.equal(messages.length, 0);
+    item.command_status = 'acknowledged';
+    context.updateCommandFeedback();
+    assert.equal(box.textContent, 'Device confirmed the command. Cooling fan: Manual mode, reported output OFF.');
+    assert.equal(context.queuedCommand, null);
+    context.updateCommandFeedback();
+    assert.equal(messages.length, 1);
+});
+
+test('expired commands replace the queued banner with a connection error', () => {
+    const { context, messages } = commandFeedback({ command_status: 'expired' });
+    context.updateCommandFeedback();
+    assert.equal(messages[0].error, true);
+    assert.match(messages[0].text, /did not confirm.*expired/);
+    assert.equal(context.queuedCommand, null);
+});
+
+test('command confirmation preserves a newer unrelated message', () => {
+    const { context, messages, box } = commandFeedback({ command_status: 'acknowledged' }, 'Report unavailable.');
+    context.updateCommandFeedback();
+    assert.equal(messages.length, 0);
+    assert.equal(box.textContent, 'Report unavailable.');
+    assert.equal(context.queuedCommand, null);
+});
+
+test('a later command clears the stale queued banner without claiming confirmation', () => {
+    const { context, box } = commandFeedback({ command_id: '25', command_status: 'acknowledged' });
+    context.updateCommandFeedback();
+    assert.equal(box.textContent, '');
+    assert.equal(context.queuedCommand, null);
+});
+
+test('pending command polling runs every second even before the queued command appears in a snapshot', () => {
+    const intervals = [];
+    let refreshes = 0;
+    const context = {
+        document: { hidden: false }, queuedCommand: { id: 24 }, snapshot: { actuators: [] },
+        setInterval: (callback, milliseconds) => intervals.push({ callback, milliseconds }),
+        refresh: () => refreshes++, updateActuatorControls() {},
+        actuatorControl: (item) => ({ pending: item.command_status === 'pending' }),
+    };
+    vm.createContext(context);
+    vm.runInContext(source.slice(source.indexOf('    setInterval('), source.lastIndexOf('})();')), context);
+    intervals.filter((timer) => timer.milliseconds === 1000).forEach((timer) => timer.callback());
+    assert.equal(refreshes, 1);
+    context.queuedCommand = null;
+    intervals.filter((timer) => timer.milliseconds === 1000).forEach((timer) => timer.callback());
+    assert.equal(refreshes, 1, 'An idle dashboard should use its normal polling interval.');
+    context.queuedCommand = { id: 24 };
+    context.document.hidden = true;
+    intervals.forEach((timer) => timer.callback());
+    assert.equal(refreshes, 1, 'A hidden dashboard should not poll.');
+});

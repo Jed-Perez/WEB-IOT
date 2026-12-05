@@ -107,14 +107,15 @@ final class GreenhouseController extends ApiController
     public function ingest(): void
     {
         $device = $this->device();
-        $input = \App\Core\Telemetry::normalize($this->input());
-        $this->json(['id' => (new Greenhouse())->record((int) $device['id'], $input)], 201);
+        // The model validates once; pH is already calibrated by the device.
+        $this->json(['id' => (new Greenhouse())->record((int) $device['id'], $this->input())], 201);
     }
 
     public function pending(): void
     {
         $device = $this->device();
-        $this->json(['commands' => (new Greenhouse())->pending((int) $device['id']), 'thresholds' => (new SensorThreshold())->all(), 'server_time' => gmdate('Y-m-d\TH:i:s\Z')]);
+        $serverTime = Database::query("SELECT CONCAT(DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%s'), 'Z') AS server_time")->get_result()->fetch_assoc()['server_time'];
+        $this->json(['commands' => (new Greenhouse())->pending((int) $device['id']), 'thresholds' => (new SensorThreshold())->all(), 'server_time' => $serverTime]);
     }
 
     public function acknowledge(): void

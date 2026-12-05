@@ -7,6 +7,7 @@ use App\Core\Controller;
 use App\Core\Mailer;
 use App\Core\RememberLogin;
 use App\Core\RateLimit;
+use App\Core\RegistrationVerification;
 use App\Core\HttpException;
 use App\Models\PasswordReset;
 use App\Models\User;
@@ -41,7 +42,10 @@ final class AuthController extends Controller
         if ($user !== null && password_verify($password, $user['password'])) {
             RateLimit::clear('login-account', $email);
             if ($user['status'] !== 'Active') {
-                $this->render('auth/login', ['error' => 'Your account is awaiting administrator approval or has been disabled.', 'email' => $email, 'notice' => '', 'remember' => $remember]);
+                $error = $user['status'] === 'Pending'
+                    ? 'Your account is awaiting administrator approval. You can sign in after an administrator approves it.'
+                    : 'Your account has been disabled or rejected. Contact an administrator.';
+                $this->render('auth/login', ['error' => $error, 'email' => $email, 'notice' => '', 'remember' => $remember]);
                 return;
             }
             RememberLogin::forget();
@@ -247,15 +251,13 @@ final class AuthController extends Controller
             $userModel = new User();
             if ($userModel->findByEmail($email) !== null) {
                 $error = 'That email is already registered.';
+            } elseif (!Mailer::configured()) {
+                $error = 'Email verification is temporarily unavailable. Please contact the administrator.';
             } else {
-                try {
-                    $status = $userModel->create($name, $email, password_hash($password, PASSWORD_DEFAULT));
-                } catch (\mysqli_sql_exception $exception) {
-                    if ($exception->getCode() !== 1062) throw $exception;
-                    throw new \App\Core\HttpException(409, 'That email is already registered.');
-                }
-                $_SESSION['flash'] = $status === 'Active' ? 'Administrator account created. You can sign in now.' : 'Account created. An administrator must approve it before you can sign in.';
-                gp_redirect('login');
+                if (!$this->checkRegistrationRateLimit($email, false, false)) return;
+                RegistrationVerification::begin($name, $email, password_hash($password, PASSWORD_DEFAULT));
+                $this->sendRegistrationCode();
+                return;
             }
         }
 
@@ -264,6 +266,86 @@ final class AuthController extends Controller
             'name' => $name,
             'email' => $email
         ]);
+    }
+
+    public function showEmailVerification(): void
+    {
+        $this->renderEmailVerification();
+    }
+
+    public function verifyRegistrationEmail(): void
+    {
+        $this->requireCsrf();
+        $registration = RegistrationVerification::pending();
+        if (!$registration) gp_redirect('register');
+        if (!$this->checkRegistrationRateLimit($registration['email'], true)) return;
+        if (!RegistrationVerification::verify(trim((string) ($_POST['code'] ?? '')))) {
+            $this->renderEmailVerification('That code is invalid, expired, or has reached the attempt limit. Request a new code.');
+            return;
+        }
+        try {
+            $status = (new User())->create($registration['name'], $registration['email'], $registration['password_hash']);
+        } catch (\mysqli_sql_exception $exception) {
+            if ($exception->getCode() !== 1062) throw $exception;
+            RegistrationVerification::clear();
+            $_SESSION['flash'] = 'That email is already registered. Sign in or reset your password.';
+            gp_redirect('login');
+        }
+        RegistrationVerification::clear();
+        $_SESSION['flash'] = $status === 'Active'
+            ? 'Email verified. Administrator account created. You can sign in now.'
+            : 'Email verified. An administrator must approve your account before you can sign in.';
+        gp_redirect('login');
+    }
+
+    public function resendRegistrationCode(): void
+    {
+        $this->requireCsrf();
+        $registration = RegistrationVerification::pending();
+        if (!$registration) gp_redirect('register');
+        if (!$this->checkRegistrationRateLimit($registration['email'], false)) return;
+        $this->sendRegistrationCode();
+    }
+
+    private function sendRegistrationCode(): void
+    {
+        $registration = RegistrationVerification::pending();
+        if (!$registration) gp_redirect('register');
+        $code = RegistrationVerification::issueCode();
+        try {
+            (new Mailer())->sendRegistrationCode($registration['email'], $code);
+        } catch (RuntimeException $exception) {
+            RegistrationVerification::invalidateCode();
+            error_log('GreenPulse registration email delivery failed: ' . $exception->getMessage());
+            $this->renderEmailVerification('We could not send your verification email. Try resending, or contact the administrator. Your account has not been created.');
+            return;
+        }
+        gp_redirect('verify-email');
+    }
+
+    private function renderEmailVerification(string $error = ''): void
+    {
+        $registration = RegistrationVerification::pending();
+        if (!$registration) gp_redirect('register');
+        $this->render('auth/verify-email', ['email' => $registration['email'], 'error' => $error,
+            'codeSent' => isset($registration['code_hash'])]);
+    }
+
+    private function checkRegistrationRateLimit(string $email, bool $verifying, bool $verificationPage = true): bool
+    {
+        try {
+            $scope = $verifying ? 'registration-verify' : 'registration-send';
+            RateLimit::hit($scope . '-ip', RateLimit::ip(), $verifying ? 30 : 20, 3600);
+            RateLimit::hit($scope . '-email', $email, $verifying ? 10 : 3, 3600);
+            return true;
+        } catch (HttpException $exception) {
+            if ($exception->status !== 429) throw $exception;
+            $this->response->setStatusCode(429);
+            if ($verificationPage) $this->renderEmailVerification($exception->getMessage());
+            else $this->render('auth/register', ['name' => trim((string) ($_POST['full_name'] ?? '')),
+                'email' => $email, 'error' => $exception->getMessage()]);
+            return false;
+        }
     }
 
     public function logout(): void

@@ -29,6 +29,7 @@ final class SensorThreshold
 
         $thresholds = [];
         while ($row = $result->fetch_assoc()) {
+            if (!(new \Config\GreenPulseSensors())->enabled($row['sensor_key'])) continue;
             $thresholds[] = [
                 'key' => $row['sensor_key'],
                 'name' => $row['display_name'],
@@ -87,7 +88,6 @@ final class SensorThreshold
                 ('temperature', 'Temperature', 'C', 10, 40, 18, 24, 1, 1),
                 ('humidity', 'Humidity', '%', 30, 100, 50, 70, 0, 2),
                 ('ph', 'pH level', '', 4, 9, 5.5, 6.5, 1, 3),
-                ('tds', 'TDS', 'ppm', 0, 1500, 560, 840, 0, 4),
                 ('water_temperature', 'Water temperature', 'C', 0, 50, 18, 24, 1, 5)"
         );
     }

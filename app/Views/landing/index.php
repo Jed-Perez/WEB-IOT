@@ -28,7 +28,7 @@
             <div class="landing-metrics" aria-label="Monitored environmental conditions">
                 <span><?= view('partials/icon', ['name' => 'temperature']) ?> Temperature</span>
                 <span><?= view('partials/icon', ['name' => 'drop']) ?> Humidity</span>
-                <span><?= view('partials/icon', ['name' => 'leaf']) ?> pH &amp; TDS</span>
+                <span><?= view('partials/icon', ['name' => 'leaf']) ?> pH &amp; water temperature</span>
             </div>
         </div>
         <div class="landing-visual">
@@ -36,7 +36,7 @@
             <span class="landing-photo-label">Built for lettuce growers</span>
             <div class="landing-hero-note">
                 <?= view('partials/icon', ['name' => 'leaf']) ?>
-                <span><strong>Your greenhouse, at a glance.</strong><small>Monitoring · Alerts · Equipment control</small></span>
+                <span class="landing-hero-note-copy"><strong>Your greenhouse, at a glance.</strong><small>Monitoring · Alerts · Equipment control</small></span>
             </div>
         </div>
     </section>
@@ -47,7 +47,7 @@
             <h2>Designed for a more informed growing workflow.</h2>
         </div>
         <p>GreenPulse is a web-based greenhouse monitoring interface created to help urban farming operators keep track of lettuce-growing conditions. It brings sensor readings, historical trends, alerts, and equipment controls together in one place.</p>
-        <p class="landing-prototype-note"><strong>Project prototype:</strong> sensor readings, alerts, and actuator controls currently use sample data. ESP32, MQTT, and relay hardware are not connected yet.</p>
+        <p class="landing-prototype-note">GreenPulse brings ESP32 sensor telemetry, historical trends, alerts, and equipment controls together. The dashboard reports unavailable sensors and flags readings older than 60 seconds so connection problems remain visible.</p>
     </section>
 
     <section class="landing-section landing-features-section" id="features">
@@ -59,7 +59,7 @@
             <article class="landing-feature-card">
                 <span class="feature-icon"><?= view('partials/icon', ['name' => 'temperature']) ?></span>
                 <h3>Environmental monitoring</h3>
-                <p>Review temperature, humidity, pH, and TDS readings alongside their target ranges.</p>
+                <p>Review air and water temperature, humidity, and pH alongside their target ranges.</p>
             </article>
             <article class="landing-feature-card">
                 <span class="feature-icon"><?= view('partials/icon', ['name' => 'chart']) ?></span>
@@ -69,7 +69,7 @@
             <article class="landing-feature-card">
                 <span class="feature-icon"><?= view('partials/icon', ['name' => 'controls']) ?></span>
                 <h3>Alerts &amp; equipment</h3>
-                <p>See sample environmental alerts and explore cooling fan controls from the dashboard.</p>
+                <p>Review sensor alerts and manage automatic or manual cooling-fan controls for a connected greenhouse.</p>
             </article>
         </div>
     </section>

@@ -1,4 +1,3 @@
-
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -8,25 +7,23 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <Adafruit_ADS1X15.h>
+#include <Preferences.h>
 #include <time.h>
 #include <math.h>
 #include "secrets.h"
-#include "Calibration.h"
 #include "Transport.h"
-#include "FanPolicyChecks.h"
+#include "Calibration.h"
 
 // ==========================================
-// GREENPULSE SMART GREENHOUSE SYSTEM
-// ESP32 WEB DASHBOARD INTEGRATION
+// GREENPULSE SMART LETTUCE GREENHOUSE
+// VERSION WITHOUT TDS SENSOR
 // ==========================================
 
-const char* FIRMWARE_VERSION = "GreenPulse sensor reliability v3";
-
-// API CONFIGURATION
-// Endpoint and trusted CA are configured in Transport.h.
+// Wi-Fi/device credentials: secrets.h (ignored by Git).
+// API endpoint and TLS settings: Transport.h.
 
 // ==========================================
-// HARDWARE CONFIGURATION
+// PIN CONFIGURATION
 // ==========================================
 
 #define DHT_PIN 4
@@ -36,40 +33,28 @@ const char* FIRMWARE_VERSION = "GreenPulse sensor reliability v3";
 #define SCL_PIN 22
 #define RELAY_PIN 26
 
+// ACTIVE LOW RELAY
 #define RELAY_ON LOW
 #define RELAY_OFF HIGH
 
 const int FAN_ACTUATOR_ID = 1;
 
 // ==========================================
-// SENSOR CONFIGURATION
+// CALIBRATED PH CONSTANTS
 // ==========================================
 
-// Keep FALSE for real operation until
-// pH and TDS calibration is completed.
-
-
-
-
-// Example placeholders ONLY.
-// Replace after proper calibration.
-
-
-
-
-const float PH_DIVIDER = 2.0;
-
-// WARNING:
-// Enable only using an isolated test database.
-// These are demonstration values, not measurements.
-
-const bool DEMO_MODE = false;
-
-const float DEMO_PH = 6.0;
-const float DEMO_TDS = 700.0;
+// The verified conversion and divider are defined together in Calibration.h.
 
 // ==========================================
-// TIME INTERVALS
+// DEFAULT TEMPERATURE THRESHOLDS
+// Updated automatically from the dashboard
+// ==========================================
+
+float fanOnTemp = 24.0;
+float fanOffTemp = 18.0;
+
+// ==========================================
+// TIME SETTINGS
 // ==========================================
 
 const unsigned long SENSOR_INTERVAL = 5000;
@@ -77,7 +62,7 @@ const unsigned long TELEMETRY_INTERVAL = 15000;
 const unsigned long COMMAND_INTERVAL = 3000;
 const unsigned long HEARTBEAT_INTERVAL = 30000;
 const unsigned long WIFI_RETRY_INTERVAL = 30000;
-const unsigned long CONNECTION_TIMEOUT = 15000;
+const unsigned long API_TIMEOUT = 15000;
 
 const unsigned long MAX_MANUAL_RUN = 120000;
 const unsigned long MIN_COOLDOWN = 15000;
@@ -92,189 +77,212 @@ OneWire oneWire(DS18B20_PIN);
 DallasTemperature waterSensor(&oneWire);
 
 Adafruit_ADS1115 ads;
-
-bool adsReady = false;
-
-// ==========================================
-// SHARED SYSTEM STATE
-// ==========================================
-
-struct SystemState {
-  float airTemp = NAN;
-  float humidity = NAN;
-  float waterTemp = NAN;
-  float phVoltage = NAN;
-  float tdsVoltage = NAN;
-  float phValue = NAN;
-  float tdsValue = NAN;
-
-  float tempLow = 18.0;
-  float tempHigh = 24.0;
-
-  bool fanOn = false;
-  bool autoMode = true;
-  bool apiOnline = false;
-  bool thresholdsKnown = false;
-  unsigned long lastSensorSample = 0;
-
-  unsigned long lastApiContact = 0;
-  unsigned long manualStarted = 0;
-  unsigned long manualDuration = MAX_MANUAL_RUN;
-
-  unsigned long lastFanOff = 0;
-  unsigned long cooldown = MIN_COOLDOWN;
-
-  unsigned long stateVersion = 0;
-};
-
-SystemState state;
+Preferences preferences;
 
 SemaphoreHandle_t stateMutex;
 
+// ==========================================
+// SENSOR VARIABLES
+// ==========================================
+
+float airTemp = NAN;
+float humidity = NAN;
+float waterTemp = NAN;
+
+float phADCVoltage = NAN;
+float phVoltage = NAN;
+float phValue = NAN;
+
+bool adsReady = false;
+bool preferencesReady = false;
+
+// ==========================================
+// SYSTEM VARIABLES
+// ==========================================
+
+bool fanOn = false;
+bool automaticMode = true;
+bool apiOnline = false;
+
 unsigned long lastSensorRead = 0;
-unsigned long lastDisplay = 0;
+unsigned long lastValidAir = 0;
 
-// Commands received from API
-struct FanCommand {
-  long id;
-  bool automatic;
-  bool on;
-  unsigned long duration;
-  unsigned long cooldown;
-  unsigned long validUntil;
-};
+unsigned long lastTelemetry = 0;
+unsigned long lastCommandPoll = 0;
+unsigned long lastHeartbeat = 0;
+unsigned long lastWiFiRetry = 0;
+unsigned long lastApiContact = 0;
 
-// Result returned by local controller
-struct CommandResult {
-  long id;
-  bool applied;
-  bool on;
-};
+unsigned long manualStarted = 0;
+unsigned long manualDuration = MAX_MANUAL_RUN;
 
-QueueHandle_t commandQueue;
-QueueHandle_t resultQueue;
+unsigned long lastFanOff = 0;
+unsigned long fanCooldown = MIN_COOLDOWN;
+
+unsigned long stateVersion = 1;
+unsigned long reportedVersion = 0;
 
 long lastProcessedCommand = 0;
-bool lastCommandResult = false;
-
-// ==========================================
-// SHARED STATE SNAPSHOT
-// ==========================================
-
-SystemState getState() {
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  SystemState copy = state;
-  xSemaphoreGive(stateMutex);
-
-  return copy;
-}
+long pendingAckId = 0;
+bool pendingAckState = false;
 
 // ==========================================
 // FAN CONTROL
+// Call while holding stateMutex
 // ==========================================
 
-// Called while stateMutex is held.
+void setFan(bool on) {
 
-void setFanLocked(bool on) {
-
-  if (state.fanOn == on) {
+  if (fanOn == on) {
     return;
   }
 
-  digitalWrite(RELAY_PIN,
-               on ? RELAY_ON : RELAY_OFF);
+  digitalWrite(
+    RELAY_PIN,
+    on ? RELAY_ON : RELAY_OFF
+  );
 
-  state.fanOn = on;
-  state.stateVersion++;
+  fanOn = on;
+  stateVersion++;
 
   if (!on) {
-    state.lastFanOff = millis();
+    lastFanOff = millis();
   }
 
-  Serial.print("FAN STATE CHANGED: ");
+  Serial.print("FAN STATE: ");
   Serial.println(on ? "ON" : "OFF");
 }
 
-bool cooldownFinishedLocked() {
-  return millis() - state.lastFanOff >=
-         state.cooldown;
+bool cooldownFinished() {
+
+  return millis() - lastFanOff >= fanCooldown;
 }
 
-void automaticControlLocked() {
-  const FanDecision next = decideFan(state.fanOn, true, state.apiOnline,
-    state.lastSensorSample != 0 && millis() - state.lastSensorSample < 15000,
-    state.thresholdsKnown, state.airTemp, state.tempLow, state.tempHigh,
-    cooldownFinishedLocked(), false);
-  setFanLocked(next.on);
+void setAutomaticMode(bool enabled) {
+
+  if (automaticMode != enabled) {
+    automaticMode = enabled;
+    stateVersion++;
+  }
 }
 
-// ==========================================
-// PH AND TDS CONVERSION
-// ==========================================
+void automaticFanControl() {
 
-float calculatePH(float voltage) {
-
-  if (!PH_CALIBRATED || !isfinite(PH_SLOPE) || PH_SLOPE == 0 || !isfinite(PH_OFFSET) || !isfinite(voltage)) {
-    return NAN;
+  if (!automaticMode) {
+    return;
   }
 
-  float ph = PH_SLOPE * voltage + PH_OFFSET;
+  if (!isfinite(airTemp) ||
+      millis() - lastValidAir >= 15000) {
 
-  if (ph < 0 || ph > 14) {
-    return NAN;
+    setFan(false);
+    return;
   }
 
-  return ph;
-}
+  if (airTemp >= fanOnTemp) {
 
-float calculateTDS(float voltage,
-                   float temperature) {
+    if (cooldownFinished()) {
+      setFan(true);
+    }
 
-  if (!TDS_CALIBRATED || !isfinite(TDS_K) || TDS_K <= 0 ||
-      !isfinite(voltage) ||
-      !isfinite(temperature) ||
-      voltage < 0 ||
-      temperature < 0 ||
-      temperature > 50) {
+  } else if (airTemp <= fanOffTemp) {
 
-    return NAN;
+    setFan(false);
   }
 
-  float compensation =
-    1.0 + 0.02 * (temperature - 25.0);
-
-  float ec =
-      133.42 * voltage * voltage * voltage
-    - 255.86 * voltage * voltage
-    + 857.39 * voltage;
-
-  float tds =
-    (ec * TDS_K / compensation) * 0.5;
-
-  if (tds < 0 || tds > 10000) {
-    return NAN;
-  }
-
-  return tds;
+  // Between the two thresholds,
+  // retain the previous fan state.
 }
 
 // ==========================================
-// READ ADS1115
+// INDEPENDENT SAFETY TASK
 // ==========================================
 
-float readAverageVoltage(int channel) {
+void safetyTask(void* parameter) {
+
+  while (true) {
+
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+    bool connectionLost =
+      WiFi.status() != WL_CONNECTED ||
+      !apiOnline ||
+      millis() - lastApiContact >= API_TIMEOUT;
+
+    if (connectionLost) {
+
+      apiOnline = false;
+
+      setFan(false);
+      setAutomaticMode(true);
+
+    } else if (!automaticMode && fanOn) {
+
+      if (millis() - manualStarted >=
+          manualDuration) {
+
+        setFan(false);
+        setAutomaticMode(true);
+
+        Serial.println(
+          "MANUAL TIMER EXPIRED"
+        );
+
+        Serial.println(
+          "RETURNED TO AUTOMATIC MODE"
+        );
+      }
+
+    } else if (automaticMode) {
+
+      automaticFanControl();
+    }
+
+    xSemaphoreGive(stateMutex);
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ==========================================
+// PH SENSOR READING
+// ==========================================
+
+float readPHADCVoltage() {
 
   float total = 0;
 
-  for (int i = 0; i < 10; i++) {
+  for (int i = 0; i < 30; i++) {
 
     int16_t raw =
-      ads.readADC_SingleEnded(channel);
+      ads.readADC_SingleEnded(0);
 
     total += ads.computeVolts(raw);
+
+    delay(20);
   }
 
-  return total / 10.0;
+  return total / 30.0;
+}
+
+float calculatePH(float voltage) {
+
+  if (!PH_CALIBRATED || !isfinite(PH_SLOPE) || PH_SLOPE == 0 ||
+      !isfinite(PH_OFFSET) || !isfinite(voltage) ||
+      voltage < 0 ||
+      voltage > 5.2) {
+
+    return NAN;
+  }
+
+  float value =
+    PH_SLOPE * voltage + PH_OFFSET;
+
+  if (value < 0 || value > 14) {
+    return NAN;
+  }
+
+  return value;
 }
 
 // ==========================================
@@ -283,43 +291,54 @@ float readAverageVoltage(int channel) {
 
 void readSensors() {
 
-  float air = dht.readTemperature();
-  float hum = dht.readHumidity();
+  float newAir = dht.readTemperature();
+  float newHumidity = dht.readHumidity();
 
-  if (isnan(air) || air < -40 || air > 80) {
-    air = NAN;
+  if (!isfinite(newAir) ||
+      newAir < -40 ||
+      newAir > 80) {
+
+    newAir = NAN;
   }
 
-  if (isnan(hum) || hum < 0 || hum > 100) {
-    hum = NAN;
+  if (!isfinite(newHumidity) ||
+      newHumidity < 0 ||
+      newHumidity > 100) {
+
+    newHumidity = NAN;
   }
 
-  // Non-blocking DS18B20 conversion:
-  // read previous conversion and start next.
-
-  float water = waterSensor.getTempCByIndex(0);
+  // WATER TEMPERATURE
 
   waterSensor.requestTemperatures();
 
-  if (water == DEVICE_DISCONNECTED_C ||
-      water < -55 || water > 125) {
+  float newWater =
+    waterSensor.getTempCByIndex(0);
 
-    water = NAN;
+  if (newWater == DEVICE_DISCONNECTED_C ||
+      !isfinite(newWater) ||
+      newWater < 0 ||
+      newWater > 50) {
+
+    newWater = NAN;
   }
 
-  float phV = NAN;
-  float tdsV = NAN;
+  // PH SENSOR
+
+  float newADC = NAN;
+  float newPHVoltage = NAN;
+  float newPH = NAN;
 
   Wire.beginTransmission(0x48);
 
-  bool connected =
+  bool adcConnected =
     Wire.endTransmission() == 0;
 
-  if (!connected) {
+  if (!adcConnected) {
     adsReady = false;
   }
 
-  if (!adsReady && connected) {
+  if (!adsReady && adcConnected) {
 
     adsReady = ads.begin(0x48);
 
@@ -330,160 +349,92 @@ void readSensors() {
 
   if (adsReady) {
 
-    phV = readAverageVoltage(0) * PH_DIVIDER;
-    tdsV = readAverageVoltage(1);
+    newADC = readPHADCVoltage();
 
-    if (phV < 0 || phV > 5.2) {
-      phV = NAN;
-    }
+    newPHVoltage =
+      newADC * PH_DIVIDER;
 
-    if (tdsV < 0 || tdsV > 3.3) {
-      tdsV = NAN;
-    }
+    newPH = calculatePH(newPHVoltage);
   }
+
+  // UPDATE SHARED SENSOR VALUES
 
   xSemaphoreTake(stateMutex, portMAX_DELAY);
 
-  state.airTemp = air;
-  state.humidity = hum;
-  state.waterTemp = water;
-  state.phVoltage = phV;
-  state.tdsVoltage = tdsV;
+  airTemp = newAir;
+  humidity = newHumidity;
+  waterTemp = newWater;
 
-  state.phValue = calculatePH(phV);
-  state.tdsValue = calculateTDS(tdsV, water);
-  state.lastSensorSample = millis();
+  phADCVoltage = newADC;
+  phVoltage = newPHVoltage;
+  phValue = newPH;
+
+  if (isfinite(airTemp)) {
+    lastValidAir = millis();
+  }
 
   xSemaphoreGive(stateMutex);
 }
 
 // ==========================================
-// LOCAL SAFETY CONTROL
+// WIFI CONNECTION
 // ==========================================
 
-// Separate task so HTTP requests do not block
-// the manual relay timer.
+void connectWiFi() {
 
-void safetyTask(void* parameter) {
+  WiFi.disconnect();
 
-  for (;;) {
+  delay(500);
 
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
+  Serial.println();
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(WIFI_SSID);
 
-    bool connectionLost =
-      !state.apiOnline ||
-      WiFi.status() != WL_CONNECTED ||
-      millis() - state.lastApiContact >=
-      CONNECTION_TIMEOUT;
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-    if (connectionLost) state.apiOnline = false;
-    const FanDecision next = decideFan(state.fanOn, state.autoMode, !connectionLost,
-      state.lastSensorSample != 0 && millis() - state.lastSensorSample < 15000,
-      state.thresholdsKnown, state.airTemp, state.tempLow, state.tempHigh,
-      cooldownFinishedLocked(), millis() - state.manualStarted >= state.manualDuration);
-    setFanLocked(next.on);
-    if (state.autoMode != next.automatic) {
-      state.autoMode = next.automatic;
-      state.stateVersion++;
-    }
+  unsigned long started = millis();
 
-    // Apply queued dashboard commands.
-    FanCommand command;
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - started < 20000) {
 
-    if (xQueueReceive(commandQueue,
-                      &command, 0) == pdTRUE) {
-
-      CommandResult result;
-
-      result.id = command.id;
-      result.applied = false;
-      result.on = state.fanOn;
-
-      bool expired =
-        (int32_t)(millis() -
-                  command.validUntil) >= 0;
-
-      if (!connectionLost && !expired) {
-
-        if (command.id == lastProcessedCommand) {
-
-          // Retry acknowledgement without
-          // restarting the manual timer.
-          result.applied = true;
-          result.on = lastCommandResult;
-
-        } else {
-
-          if (command.cooldown >= MIN_COOLDOWN) {
-            state.cooldown = command.cooldown;
-          }
-
-          if (command.automatic) {
-
-            state.autoMode = true;
-            state.stateVersion++;
-
-            automaticControlLocked();
-
-            result.applied = true;
-
-          } else if (!command.on) {
-
-            state.autoMode = false;
-            state.stateVersion++;
-
-            setFanLocked(false);
-
-            result.applied = true;
-
-          } else if (!state.fanOn &&
-                     cooldownFinishedLocked() &&
-                     command.duration > 0 &&
-                     state.thresholdsKnown && isfinite(state.airTemp) &&
-                     state.lastSensorSample != 0 &&
-                     millis() - state.lastSensorSample < 15000) {
-
-            state.autoMode = false;
-            state.stateVersion++;
-
-            state.manualStarted = millis();
-
-            state.manualDuration =
-              min(command.duration,
-                  MAX_MANUAL_RUN);
-
-            setFanLocked(true);
-
-            result.applied = true;
-          }
-
-          if (result.applied) {
-
-            lastProcessedCommand = command.id;
-            lastCommandResult = state.fanOn;
-
-            result.on = state.fanOn;
-          }
-        }
-      }
-
-      xQueueOverwrite(resultQueue, &result);
-    }
-
-    xSemaphoreGive(stateMutex);
-
-    vTaskDelay(pdMS_TO_TICKS(50));
+    delay(500);
+    Serial.print(".");
   }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WIFI CONNECTED!");
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+
+    Serial.print("Signal Strength: ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+
+  } else {
+
+    Serial.println("WIFI CONNECTION FAILED");
+
+    WiFi.disconnect();
+  }
+
+  lastWiFiRetry = millis();
 }
 
 // ==========================================
 // HTTP API REQUEST
 // ==========================================
 
-int apiRequest(const char* method,
-               const char* path,
-               const String& body,
-               String& response) {
+int apiRequest(
+  const char* method,
+  const char* endpoint,
+  const String& body,
+  String& response
+) {
 
   response = "";
 
@@ -495,7 +446,8 @@ int apiRequest(const char* method,
   WiFiClientSecure secureClient;
   HTTPClient http;
 
-  String url = String(API_BASE) + path;
+  String url =
+    String(API_BASE) + endpoint;
 
   bool started = false;
   if (url.startsWith("https://")) {
@@ -508,12 +460,10 @@ int apiRequest(const char* method,
   } else if (url.startsWith("http://") && ALLOW_LOCAL_HTTP) {
     started = http.begin(client, url);
   }
-  if (!started) {
-    return -1;
-  }
+  if (!started) return -1;
 
-  http.setConnectTimeout(2500);
-  http.setTimeout(2500);
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
 
   http.addHeader(
     "Authorization",
@@ -525,7 +475,7 @@ int apiRequest(const char* method,
     "application/json"
   );
 
-  int code;
+  int httpCode;
 
   if (strcmp(method, "POST") == 0) {
 
@@ -534,14 +484,14 @@ int apiRequest(const char* method,
       "application/json"
     );
 
-    code = http.POST(body);
+    httpCode = http.POST(body);
 
   } else {
 
-    code = http.GET();
+    httpCode = http.GET();
   }
 
-  if (code > 0) {
+  if (httpCode > 0) {
     response = http.getString();
   }
 
@@ -550,106 +500,133 @@ int apiRequest(const char* method,
   Serial.print("[API] ");
   Serial.print(method);
   Serial.print(" ");
-  Serial.print(path);
+  Serial.print(endpoint);
   Serial.print(" -> ");
-  Serial.println(code);
+  Serial.println(httpCode);
 
-  if (code >= 200 && code < 300) {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
 
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
+  if (httpCode >= 200 && httpCode < 300) {
 
-    state.apiOnline = true;
-    state.lastApiContact = millis();
+    apiOnline = true;
+    lastApiContact = millis();
 
-    xSemaphoreGive(stateMutex);
+  } else if (httpCode == 401 ||
+             httpCode == 403) {
 
-  } else {
-
-    Serial.println(response);
-
-    if (code == 401 || code == 403) {
-
-      xSemaphoreTake(stateMutex, portMAX_DELAY);
-      state.apiOnline = false;
-      xSemaphoreGive(stateMutex);
-    }
+    apiOnline = false;
   }
 
-  return code;
+  xSemaphoreGive(stateMutex);
+
+  if (httpCode < 0) {
+
+    Serial.println(
+      HTTPClient::errorToString(httpCode)
+    );
+
+  } else if (httpCode >= 400) {
+
+    Serial.println(response);
+  }
+
+  return httpCode;
 }
 
 // ==========================================
-// SEND SENSOR TELEMETRY
+// SEND TELEMETRY WITHOUT TDS
 // ==========================================
 
 void sendTelemetry() {
-  SystemState s = getState();
-  if (!s.lastSensorSample || millis() - s.lastSensorSample >= 15000) {
-    Serial.println("[TELEMETRY] Sensor sample stale; waiting for a fresh acquisition.");
-    return;
-  }
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  float t = airTemp;
+  float h = humidity;
+  float w = waterTemp;
+  float p = phValue;
+  float v = phVoltage;
+
+  xSemaphoreGive(stateMutex);
+
+  // Send each valid measurement independently; a failed probe must not
+  // suppress the air or water readings. Never synthesize TDS values.
   JsonDocument doc;
-  int available = 0;
-
-  // Missing or uncalibrated sensors are explicitly unknown, never fake zeros.
-  auto addReading = [&](const char* key, float value, float low, float high) {
-    doc[key] = nullptr;
-    if (isfinite(value) && value >= low && value <= high) {
-      doc[key] = value;
-      available++;
-    }
-  };
-
-  addReading("temperature", s.airTemp, -40, 85);
-  addReading("humidity", s.humidity, 0, 100);
-  addReading("water_temperature", s.waterTemp, 0, 50);
-  addReading("ph", DEMO_MODE ? DEMO_PH : s.phValue, 0, 14);
-  addReading("tds", DEMO_MODE ? DEMO_TDS : s.tdsValue, 0, 10000);
-  // Upload the measured signals even when pH/ppm conversion is not calibrated.
-  addReading("ph_voltage", s.phVoltage, 0, 5.2);
-  addReading("tds_voltage", s.tdsVoltage, 0, 3.3);
-  if (!DEMO_MODE) {
-    doc["diagnostics"]["ph"]["calibrated"] = PH_CALIBRATED && PH_SLOPE != 0 && isfinite(PH_SLOPE) && isfinite(PH_OFFSET);
-    doc["diagnostics"]["tds"]["calibrated"] = TDS_CALIBRATED && TDS_K > 0 && isfinite(TDS_K);
-    if (PH_CALIBRATED_AT[0]) doc["diagnostics"]["ph"]["calibrated_at"] = PH_CALIBRATED_AT;
-    if (TDS_CALIBRATED_AT[0]) doc["diagnostics"]["tds"]["calibrated_at"] = TDS_CALIBRATED_AT;
-  }
-
-  if (available == 0) {
-    Serial.println("[TELEMETRY] No valid readings yet; upload skipped.");
+  if (isfinite(t)) doc["temperature"] = t;
+  if (isfinite(h)) doc["humidity"] = h;
+  if (isfinite(p)) doc["ph"] = p;
+  if (isfinite(w)) doc["water_temperature"] = w;
+  if (isfinite(v) && v >= 0 && v <= 5.2) doc["ph_voltage"] = v;
+  if (doc.size() == 0) {
+    Serial.println("[TELEMETRY] No valid sensor readings.");
     return;
   }
-  if (DEMO_MODE) Serial.println("WARNING: DEMONSTRATION TELEMETRY");
+  doc["diagnostics"]["ph"]["calibrated"] = PH_CALIBRATED;
+  doc["diagnostics"]["ph"]["slope"] = PH_SLOPE;
+  doc["diagnostics"]["ph"]["offset"] = PH_OFFSET;
+  doc["diagnostics"]["ph"]["voltage_divider"] = PH_DIVIDER;
+  if (PH_CALIBRATED_AT[0]) {
+    doc["diagnostics"]["ph"]["calibrated_at"] = PH_CALIBRATED_AT;
+  }
 
   String body;
   serializeJson(doc, body);
-  Serial.print("[TELEMETRY] Payload: ");
+
+  Serial.println("Sending Sensor Data:");
   Serial.println(body);
 
   String response;
-  int code = apiRequest("POST", "/device/telemetry", body, response);
+
+  int code = apiRequest(
+    "POST",
+    "/device/telemetry",
+    body,
+    response
+  );
+
   if (code == 201) {
-    Serial.print("[TELEMETRY] Saved available measurements: ");
-    Serial.println(available);
+
+    Serial.println(
+      "SENSOR DATA SAVED SUCCESSFULLY!"
+    );
+
+  } else if (code == 422) {
+
+    Serial.println(
+      "API VALIDATION FAILED."
+    );
+
+    Serial.println(
+      "Check backend requirements."
+    );
+
   } else {
-    Serial.println("[TELEMETRY] Upload failed; check HTTP status and response above.");
+
+    Serial.println(
+      "TELEMETRY UPLOAD FAILED."
+    );
   }
 }
 
 // ==========================================
-// REPORT ACTUATOR STATE
+// REPORT FAN STATE
 // ==========================================
 
-bool reportFanState(SystemState s) {
+void reportFanState() {
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  bool currentOn = fanOn;
+  bool currentAuto = automaticMode;
+  unsigned long version = stateVersion;
+
+  xSemaphoreGive(stateMutex);
 
   JsonDocument doc;
 
   doc["id"] = FAN_ACTUATOR_ID;
-
-  doc["mode"] =
-    s.autoMode ? "auto" : "manual";
-
-  doc["on"] = s.fanOn;
+  doc["mode"] = currentAuto ? "auto" : "manual";
+  doc["on"] = currentOn;
 
   String body;
   serializeJson(doc, body);
@@ -663,11 +640,18 @@ bool reportFanState(SystemState s) {
     response
   );
 
-  return code >= 200 && code < 300;
+  if (code >= 200 && code < 300) {
+
+    reportedVersion = version;
+
+    Serial.println(
+      "FAN STATE REPORTED."
+    );
+  }
 }
 
 // ==========================================
-// ACKNOWLEDGE COMMAND
+// ACKNOWLEDGE DASHBOARD COMMAND
 // ==========================================
 
 int acknowledgeCommand(long id, bool on) {
@@ -691,7 +675,7 @@ int acknowledgeCommand(long id, bool on) {
 }
 
 // ==========================================
-// CONVERT SERVER UTC TIMESTAMP
+// UTC TIMESTAMP PARSER
 // ==========================================
 
 time_t parseUTC(const char* value) {
@@ -700,23 +684,31 @@ time_t parseUTC(const char* value) {
     return 0;
   }
 
-  int y, month, d, h, minute, second;
+  int year, month, day;
+  int hour, minute, second;
   char separator;
 
-  if (sscanf(value,
+  if (sscanf(
+      value,
       "%d-%d-%d%c%d:%d:%d",
-      &y, &month, &d, &separator,
-      &h, &minute, &second) != 7) {
+      &year,
+      &month,
+      &day,
+      &separator,
+      &hour,
+      &minute,
+      &second
+    ) != 7) {
 
     return 0;
   }
 
   struct tm t = {};
 
-  t.tm_year = y - 1900;
+  t.tm_year = year - 1900;
   t.tm_mon = month - 1;
-  t.tm_mday = d;
-  t.tm_hour = h;
+  t.tm_mday = day;
+  t.tm_hour = hour;
   t.tm_min = minute;
   t.tm_sec = second;
   t.tm_isdst = 0;
@@ -725,7 +717,7 @@ time_t parseUTC(const char* value) {
 }
 
 // ==========================================
-// POLL DASHBOARD COMMANDS
+// PROCESS COMMANDS
 // ==========================================
 
 void pollCommands() {
@@ -752,14 +744,11 @@ void pollCommands() {
 
   if (error) {
 
-    Serial.println(
-      "[COMMAND] Invalid JSON response."
-    );
-
+    Serial.println("JSON PARSING ERROR");
     return;
   }
 
-  // Update dashboard temperature thresholds.
+  // UPDATE TEMPERATURE THRESHOLDS
 
   for (JsonObject threshold :
        doc["thresholds"].as<JsonArray>()) {
@@ -777,163 +766,281 @@ void pollCommands() {
           low < high) {
 
         xSemaphoreTake(
-          stateMutex, portMAX_DELAY
+          stateMutex,
+          portMAX_DELAY
         );
 
-        state.tempLow = low;
-        state.tempHigh = high;
-        state.thresholdsKnown = true;
+        fanOffTemp = low;
+        fanOnTemp = high;
 
         xSemaphoreGive(stateMutex);
       }
     }
   }
 
-  const char* serverTime =
-    doc["server_time"] | "";
+  time_t serverTime = parseUTC(
+    doc["server_time"] | ""
+  );
 
-  time_t serverEpoch = parseUTC(serverTime);
-
-  if (serverEpoch <= 0) {
+  if (serverTime <= 0) {
     return;
   }
 
-  // Handle commands for cooling fan only.
+  // PROCESS COOLING FAN COMMANDS
 
-  for (JsonObject item :
+  for (JsonObject command :
        doc["commands"].as<JsonArray>()) {
 
     int actuatorId =
-      item["actuator_id"].as<int>();
+      command["actuator_id"].as<int>();
+
+    // Water pump and other actuators
+    // are not connected.
 
     if (actuatorId != FAN_ACTUATOR_ID) {
+      continue;
+    }
+
+    long commandId =
+      command["id"].as<long>();
+
+    if (commandId <= 0) {
+      continue;
+    }
+
+    time_t expires = parseUTC(
+      command["expires_at"] | ""
+    );
+
+    long remainingSeconds =
+      (long)(expires - serverTime);
+
+    unsigned long elapsed =
+      millis() - requestStarted;
+
+    if (remainingSeconds <= 0 ||
+        remainingSeconds > 60 ||
+        (long)(remainingSeconds * 1000L)
+          <= (long)elapsed + 6000L) {
 
       Serial.println(
-        "[COMMAND] Unsupported actuator ignored."
+        "COMMAND EXPIRED OR NEAR EXPIRY."
       );
 
       continue;
     }
 
-    long id = item["id"].as<long>();
+    // Retry acknowledgment without
+    // restarting the physical relay timer.
 
-    if (id <= 0) {
+    if (commandId == pendingAckId) {
+
+      int ack = acknowledgeCommand(
+        pendingAckId,
+        pendingAckState
+      );
+
+      if (ack == 200) {
+
+        pendingAckId = 0;
+
+      } else if (ack == 409 ||
+                 ack == 401 ||
+                 ack == 403 ||
+                 ack == 404) {
+
+        pendingAckId = 0;
+
+        xSemaphoreTake(
+          stateMutex,
+          portMAX_DELAY
+        );
+
+        setFan(false);
+        setAutomaticMode(true);
+        apiOnline = false;
+
+        xSemaphoreGive(stateMutex);
+      }
+
       continue;
     }
 
-    const char* mode = item["mode"] | "";
+    // Prevent replay after a restart.
+
+    if (commandId <= lastProcessedCommand) {
+      continue;
+    }
+
+    if (!preferencesReady) {
+
+      Serial.println(
+        "COMMAND STORAGE UNAVAILABLE."
+      );
+
+      continue;
+    }
+
+    const char* mode =
+      command["mode"] | "";
+
+    int desired =
+      command["desired_on"].as<int>();
+
+    long duration =
+      command["duration_seconds"].as<long>();
+
+    long cooldown =
+      command["cooldown_seconds"].as<long>();
 
     if (strcmp(mode, "auto") != 0 &&
         strcmp(mode, "manual") != 0) {
+
       continue;
     }
-
-    int desired = item["desired_on"].as<int>();
 
     if (desired != 0 && desired != 1) {
       continue;
     }
 
-    time_t expires = parseUTC(
-      item["expires_at"] | ""
-    );
-
-    long remaining =
-      (long)(expires - serverEpoch);
-
-    // Leave a conservative time margin for
-    // transport and acknowledgement.
-
-    long validMs =
-      remaining * 1000L
-      - (millis() - requestStarted)
-      - 6000L;
-
-    if (remaining <= 0 || validMs <= 0) {
-
-      Serial.println(
-        "[COMMAND] Expired or too close to expiry."
-      );
-
-      continue;
-    }
-
-    FanCommand command;
-
-    command.id = id;
-
-    command.automatic =
+    bool isAuto =
       strcmp(mode, "auto") == 0;
 
-    command.on = desired == 1;
+    bool desiredOn = desired == 1;
 
-    long duration =
-      item["duration_seconds"].as<long>();
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
 
-    long cooldown =
-      item["cooldown_seconds"].as<long>();
+    bool eligible =
+      apiOnline &&
+      WiFi.status() == WL_CONNECTED &&
+      millis() - lastApiContact < API_TIMEOUT;
 
-    command.duration =
-      constrain(duration, 0L, 120L) * 1000UL;
+    if (!isAuto && desiredOn) {
 
-    command.cooldown =
-      constrain(cooldown, 15L, 3600L) * 1000UL;
-
-    command.validUntil = millis() + validMs;
-
-    // Send command to local safety controller.
-
-    xQueueReset(resultQueue);
-
-    if (xQueueSend(commandQueue,
-                   &command,
-                   pdMS_TO_TICKS(100)) != pdTRUE) {
-
-      continue;
+      eligible =
+        eligible &&
+        !fanOn &&
+        cooldownFinished() &&
+        duration > 0;
     }
 
-    CommandResult result;
+    xSemaphoreGive(stateMutex);
 
-    if (xQueueReceive(
-        resultQueue,
-        &result,
-        pdMS_TO_TICKS(500)) != pdTRUE) {
-
-      continue;
-    }
-
-    if (result.id != id || !result.applied) {
+    if (!eligible) {
 
       Serial.println(
-        "[COMMAND] Not applied: safety restriction."
+        "COMMAND BLOCKED BY SAFETY RULE."
       );
 
       continue;
     }
 
+    // Store ID before operating hardware.
+    // A reboot cannot restart this command.
+
+    if (preferences.putLong(
+          "lastCmd", commandId
+        ) != sizeof(long)) {
+
+      Serial.println(
+        "COMMAND STORAGE FAILED."
+      );
+
+      continue;
+    }
+
+    lastProcessedCommand = commandId;
+
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+    // Recheck safety after writing storage.
+
+    elapsed = millis() - requestStarted;
+
+    eligible =
+      apiOnline &&
+      WiFi.status() == WL_CONNECTED &&
+      millis() - lastApiContact < API_TIMEOUT &&
+      remainingSeconds * 1000L >
+        (long)elapsed + 6000L;
+
+    if (!isAuto && desiredOn) {
+
+      eligible =
+        eligible &&
+        !fanOn &&
+        cooldownFinished();
+    }
+
+    if (!eligible) {
+
+      xSemaphoreGive(stateMutex);
+      continue;
+    }
+
+    fanCooldown =
+      constrain(cooldown, 15L, 3600L)
+      * 1000UL;
+
+    if (isAuto) {
+
+      setAutomaticMode(true);
+
+      automaticFanControl();
+
+    } else {
+
+      setAutomaticMode(false);
+
+      if (desiredOn) {
+
+        manualStarted = millis();
+
+        manualDuration =
+          constrain(duration, 1L, 120L)
+          * 1000UL;
+
+        setFan(true);
+
+      } else {
+
+        setFan(false);
+      }
+    }
+
+    pendingAckId = commandId;
+    pendingAckState = fanOn;
+
+    xSemaphoreGive(stateMutex);
+
     int ack = acknowledgeCommand(
-      result.id,
-      result.on
+      pendingAckId,
+      pendingAckState
     );
 
     if (ack == 200) {
 
-      Serial.print("[COMMAND] Acknowledged ID: ");
-      Serial.println(result.id);
+      pendingAckId = 0;
+
+      Serial.println(
+        "COMMAND ACKNOWLEDGED!"
+      );
 
     } else if (ack == 409 ||
                ack == 401 ||
                ack == 403 ||
                ack == 404) {
 
-      // Server rejected command.
-      // Stop and recover through next valid poll.
+      pendingAckId = 0;
 
       xSemaphoreTake(
-        stateMutex, portMAX_DELAY
+        stateMutex,
+        portMAX_DELAY
       );
 
-      state.apiOnline = false;
+      setFan(false);
+      setAutomaticMode(true);
+      apiOnline = false;
 
       xSemaphoreGive(stateMutex);
     }
@@ -941,107 +1048,76 @@ void pollCommands() {
 }
 
 // ==========================================
-// WIFI AND NETWORK TASK
+// NETWORK TASK
 // ==========================================
 
 void networkTask(void* parameter) {
 
-  unsigned long lastPoll = 0;
-  unsigned long lastTelemetry = 0;
-  unsigned long lastHeartbeat = 0;
-  unsigned long lastRetry = 0;
-  unsigned long reportedVersion = 0;
+  connectWiFi();
 
-  bool firstConnection = true;
-  bool connectionAttempted = false;
-
-  for (;;) {
-
-    unsigned long now = millis();
+  while (true) {
 
     if (WiFi.status() != WL_CONNECTED) {
 
       xSemaphoreTake(
-        stateMutex, portMAX_DELAY
+        stateMutex,
+        portMAX_DELAY
       );
 
-      state.apiOnline = false;
+      apiOnline = false;
 
       xSemaphoreGive(stateMutex);
 
-      firstConnection = true;
-
-      if (!connectionAttempted ||
-          now - lastRetry >=
+      if (millis() - lastWiFiRetry >=
           WIFI_RETRY_INTERVAL) {
 
-        connectionAttempted = true;
-        lastRetry = now;
-
-        WiFi.disconnect();
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-
-        Serial.print("Connecting WiFi: ");
-        Serial.println(WIFI_SSID);
-
-        WiFi.begin(
-          WIFI_SSID,
-          WIFI_PASSWORD
-        );
+        connectWiFi();
       }
 
     } else {
 
-      if (firstConnection) {
+      // POLL DASHBOARD COMMANDS
 
-        Serial.println("WIFI CONNECTED!");
-
-        Serial.print("ESP32 IP: ");
-        Serial.println(WiFi.localIP());
-
-        firstConnection = false;
-        configTime(0, 0, "pool.ntp.org", "time.google.com");
-
-        pollCommands();
-
-        lastPoll = millis();
-      }
-
-      if (millis() - lastPoll >=
+      if (millis() - lastCommandPoll >=
           COMMAND_INTERVAL) {
 
-        lastPoll = millis();
+        lastCommandPoll = millis();
+
         pollCommands();
       }
 
-      SystemState snapshot = getState();
+      // SEND TELEMETRY
 
-      if (snapshot.apiOnline) {
+      if (millis() - lastTelemetry >=
+          TELEMETRY_INTERVAL) {
 
-        if (millis() - lastTelemetry >=
-            TELEMETRY_INTERVAL) {
+        lastTelemetry = millis();
 
-          lastTelemetry = millis();
+        sendTelemetry();
+      }
 
-          sendTelemetry();
-        }
+      // REPORT FAN STATE / HEARTBEAT
 
-        snapshot = getState();
+      xSemaphoreTake(
+        stateMutex,
+        portMAX_DELAY
+      );
 
-        if (millis() - lastHeartbeat >=
+      unsigned long currentVersion =
+        stateVersion;
+
+      bool online = apiOnline;
+
+      xSemaphoreGive(stateMutex);
+
+      if (online &&
+          (millis() - lastHeartbeat >=
             HEARTBEAT_INTERVAL ||
-            snapshot.stateVersion !=
-            reportedVersion) {
+           currentVersion != reportedVersion)) {
 
-          if (reportFanState(snapshot)) {
+        lastHeartbeat = millis();
 
-            reportedVersion =
-              snapshot.stateVersion;
-
-            lastHeartbeat = millis();
-          }
-        }
+        reportFanState();
       }
     }
 
@@ -1050,47 +1126,82 @@ void networkTask(void* parameter) {
 }
 
 // ==========================================
-// SERIAL MONITOR DISPLAY
+// SERIAL MONITOR HELPER
 // ==========================================
 
-void printValue(const char* label,
-                float value,
-                const char* unit) {
+void printSensor(
+  const char* label,
+  float value,
+  const char* unit,
+  int decimals
+) {
 
   Serial.print(label);
 
-  if (isnan(value)) {
+  if (!isfinite(value)) {
 
     Serial.println("UNAVAILABLE");
 
   } else {
 
-    Serial.print(value, 2);
+    Serial.print(value, decimals);
     Serial.print(" ");
     Serial.println(unit);
   }
 }
 
+// ==========================================
+// SERIAL MONITOR DISPLAY
+// ==========================================
+
 void displayStatus() {
 
-  SystemState s = getState();
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  float t = airTemp;
+  float h = humidity;
+  float w = waterTemp;
+  float adc = phADCVoltage;
+  float v = phVoltage;
+  float ph = phValue;
+
+  float high = fanOnTemp;
+  float low = fanOffTemp;
+
+  bool online = apiOnline;
+  bool fan = fanOn;
+  bool autoMode = automaticMode;
+
+  unsigned long elapsed =
+    millis() - manualStarted;
+
+  unsigned long remaining =
+    elapsed < manualDuration
+      ? manualDuration - elapsed
+      : 0;
+
+  xSemaphoreGive(stateMutex);
 
   Serial.println();
-  Serial.println("==================================");
-  Serial.println(" GREENPULSE SMART GREENHOUSE");
-  Serial.println("==================================");
+  Serial.println("====================================");
+  Serial.println(" GREENPULSE SMART LETTUCE GREENHOUSE");
+  Serial.println("====================================");
 
   Serial.println(" NETWORK STATUS");
+  Serial.println("------------------------------------");
 
   Serial.print("WiFi: ");
+
   Serial.println(
     WiFi.status() == WL_CONNECTED
-      ? "CONNECTED" : "DISCONNECTED"
+      ? "CONNECTED"
+      : "DISCONNECTED"
   );
 
-  Serial.print("API: ");
+  Serial.print("API Server: ");
+
   Serial.println(
-    s.apiOnline ? "ONLINE" : "OFFLINE"
+    online ? "ONLINE" : "OFFLINE"
   );
 
   Serial.print("ESP32 IP: ");
@@ -1098,113 +1209,144 @@ void displayStatus() {
 
   if (WiFi.status() == WL_CONNECTED) {
 
-    Serial.print("WiFi Signal: ");
+    Serial.print("Signal Strength: ");
     Serial.print(WiFi.RSSI());
     Serial.println(" dBm");
   }
 
-  Serial.println("----------------------------------");
-  Serial.println(" SENSOR READINGS");
+  Serial.println("------------------------------------");
+  Serial.println(" AIR MONITORING");
+  Serial.println("------------------------------------");
 
-  printValue("Air Temperature: ",
-             s.airTemp, "C");
-
-  printValue("Humidity: ",
-             s.humidity, "%");
-
-  printValue("Water Temperature: ",
-             s.waterTemp, "C");
-
-  printValue("pH Original Voltage: ",
-             s.phVoltage, "V");
-
-  printValue("TDS Voltage: ",
-             s.tdsVoltage, "V");
-
-  if (PH_CALIBRATED) {
-
-    printValue("pH: ", s.phValue, "");
-
-  } else {
-
-    Serial.println("pH: NOT CALIBRATED");
-  }
-
-  if (TDS_CALIBRATED) {
-
-    printValue("TDS: ", s.tdsValue, "ppm");
-
-  } else {
-
-    Serial.println("TDS: NOT CALIBRATED");
-  }
-
-  Serial.println("----------------------------------");
-  Serial.println(" COOLING FAN");
-
-  Serial.print("Mode: ");
-  Serial.println(
-    s.autoMode ? "AUTOMATIC" : "MANUAL"
+  printSensor(
+    "Air Temperature: ", t, "C", 2
   );
 
-  Serial.print("Fan: ");
-  Serial.println(s.fanOn ? "ON" : "OFF");
+  printSensor(
+    "Humidity: ", h, "%", 2
+  );
 
-  printValue("Fan ON threshold: ",
-             s.tempHigh, "C");
+  Serial.print("Temperature Status: ");
 
-  printValue("Fan OFF threshold: ",
-             s.tempLow, "C");
+  if (!isfinite(t)) {
 
-  if (!s.autoMode && s.fanOn) {
+    Serial.println("SENSOR ERROR");
 
-    unsigned long elapsed =
-      millis() - s.manualStarted;
+  } else if (t > high) {
 
-    unsigned long remaining =
-      elapsed < s.manualDuration
-        ? s.manualDuration - elapsed
-        : 0;
+    Serial.println("HIGH");
 
-    Serial.print("Manual time remaining: ");
+  } else if (t < low) {
+
+    Serial.println("LOW");
+
+  } else {
+
+    Serial.println("NORMAL");
+  }
+
+  Serial.println("------------------------------------");
+  Serial.println(" WATER MONITORING");
+  Serial.println("------------------------------------");
+
+  printSensor(
+    "Water Temperature: ", w, "C", 2
+  );
+
+  printSensor(
+    "pH ADC Voltage: ", adc, "V", 4
+  );
+
+  printSensor(
+    "pH Original Voltage: ", v, "V", 4
+  );
+
+  printSensor(
+    "pH Value: ", ph, "", 2
+  );
+
+  Serial.print("pH Status: ");
+
+  if (!isfinite(ph)) {
+
+    Serial.println("INVALID READING");
+
+  } else if (ph < 5.5) {
+
+    Serial.println("BELOW IDEAL RANGE");
+
+  } else if (ph > 6.5) {
+
+    Serial.println("ABOVE IDEAL RANGE");
+
+  } else {
+
+    Serial.println("IDEAL FOR LETTUCE");
+  }
+
+  Serial.println("pH Calibration: LOADED");
+
+  Serial.print("ADS1115: ");
+
+  Serial.println(
+    adsReady ? "CONNECTED" : "ERROR"
+  );
+
+  Serial.println("------------------------------------");
+  Serial.println(" COOLING FAN CONTROL");
+  Serial.println("------------------------------------");
+
+  Serial.print("Control Mode: ");
+
+  Serial.println(
+    autoMode ? "AUTOMATIC" : "MANUAL"
+  );
+
+  Serial.print("Cooling Fan: ");
+
+  Serial.println(
+    fan ? "ON" : "OFF"
+  );
+
+  printSensor(
+    "Fan ON Threshold: ", high, "C", 1
+  );
+
+  printSensor(
+    "Fan OFF Threshold: ", low, "C", 1
+  );
+
+  if (!autoMode && fan) {
+
+    Serial.print("Manual Time Remaining: ");
     Serial.print(remaining / 1000);
     Serial.println(" seconds");
   }
 
-  Serial.println("----------------------------------");
+  Serial.println("------------------------------------");
+  Serial.println(" SYSTEM CONFIGURATION");
+  Serial.println("------------------------------------");
 
-  Serial.print("Telemetry Mode: ");
-
-  if (DEMO_MODE) {
-
-    Serial.println("DEMONSTRATION VALUES");
-
-  } else if (!PH_CALIBRATED ||
-             !TDS_CALIBRATED) {
-
-    Serial.println("LIVE READINGS + RAW pH/TDS VOLTAGES");
-
-  } else {
-
-    Serial.println("LIVE SENSOR DATA");
-  }
+  Serial.println("TDS Sensor: REMOVED");
+  Serial.println("Sensor Interval: 5 seconds");
+  Serial.println("Upload Interval: 15 seconds");
 
   Serial.print("System Uptime: ");
   Serial.print(millis() / 1000);
   Serial.println(" seconds");
 
-  Serial.println("==================================");
+  Serial.println("====================================");
 }
 
 // ==========================================
-// SETUP
+// SYSTEM SETUP
 // ==========================================
 
 void setup() {
 
   Serial.begin(115200);
 
-  // Set cooling relay to OFF.
+  // START WITH FAN OFF
 
   digitalWrite(RELAY_PIN, RELAY_OFF);
   pinMode(RELAY_PIN, OUTPUT);
@@ -1212,56 +1354,52 @@ void setup() {
   delay(1000);
 
   Serial.println();
-  Serial.println("==================================");
-  Serial.println(" GREENPULSE ESP32 INITIALIZING");
-  Serial.println("==================================");
-  Serial.print("Firmware: ");
-  Serial.println(FIRMWARE_VERSION);
-  Serial.print("API target: ");
-  Serial.println(API_BASE);
-
-  // UTC timestamps used by Device API.
+  Serial.println("====================================");
+  Serial.println(" GREENPULSE SYSTEM INITIALIZING");
+  Serial.println(" VERSION WITHOUT TDS SENSOR");
+  Serial.println("====================================");
 
   setenv("TZ", "UTC0", 1);
   tzset();
 
   stateMutex = xSemaphoreCreateMutex();
 
-  commandQueue =
-    xQueueCreate(1, sizeof(FanCommand));
+  if (!stateMutex) {
 
-  resultQueue =
-    xQueueCreate(1, sizeof(CommandResult));
-
-  if (!stateMutex ||
-      !commandQueue ||
-      !resultQueue) {
-
-    Serial.println("ERROR: Task initialization");
+    Serial.println("MUTEX CREATION FAILED");
 
     while (true) {
       delay(1000);
     }
   }
 
-  state.lastFanOff = millis();
+  // COMMAND ID STORAGE
 
-  // DHT22 initialization
+  preferencesReady =
+    preferences.begin("greenpulse", false);
+
+  if (preferencesReady) {
+
+    lastProcessedCommand =
+      preferences.getLong("lastCmd", 0);
+  }
+
+  // DHT22
 
   dht.begin();
 
-  // DS18B20 initialization
+  Serial.println("DHT22: INITIALIZED");
+
+  // DS18B20
 
   waterSensor.begin();
 
-  waterSensor.setWaitForConversion(false);
+  Serial.print("DS18B20 devices: ");
+  Serial.println(waterSensor.getDeviceCount());
 
-  waterSensor.requestTemperatures();
-
-  // ADS1115 initialization
+  // ADS1115
 
   Wire.begin(SDA_PIN, SCL_PIN);
-
   Wire.setClock(100000);
   Wire.setTimeOut(50);
 
@@ -1278,13 +1416,18 @@ void setup() {
     Serial.println("ADS1115: NOT DETECTED");
   }
 
-  // WiFi initialization
+  Serial.println("PH CALIBRATION: LOADED");
+  Serial.println("TDS SENSOR: REMOVED");
+
+  lastFanOff = millis();
+
+  // WIFI SETUP
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
 
-  // Start independent control and network tasks
+  // START SAFETY TASK
 
   BaseType_t safetyOK =
     xTaskCreatePinnedToCore(
@@ -1301,12 +1444,20 @@ void setup() {
 
     digitalWrite(RELAY_PIN, RELAY_OFF);
 
-    Serial.println("Safety task failed.");
+    Serial.println("SAFETY TASK FAILED");
 
     while (true) {
       delay(1000);
     }
   }
+
+  delay(2000);
+
+  readSensors();
+
+  lastSensorRead = millis();
+
+  // START NETWORK TASK
 
   BaseType_t networkOK =
     xTaskCreatePinnedToCore(
@@ -1321,24 +1472,16 @@ void setup() {
 
   if (networkOK != pdPASS) {
 
-    Serial.println("Network task failed.");
+    Serial.println("NETWORK TASK FAILED");
 
     while (true) {
       delay(1000);
     }
   }
 
-  delay(2000);
-
-  readSensors();
-
-  lastSensorRead = millis();
+  Serial.println("GREENPULSE SYSTEM READY");
 
   displayStatus();
-
-  lastDisplay = millis();
-
-  Serial.println("GREENPULSE SYSTEM READY");
 }
 
 // ==========================================
@@ -1347,19 +1490,12 @@ void setup() {
 
 void loop() {
 
-  unsigned long now = millis();
-
-  if (now - lastSensorRead >=
+  if (millis() - lastSensorRead >=
       SENSOR_INTERVAL) {
 
-    lastSensorRead = now;
+    lastSensorRead = millis();
 
     readSensors();
-  }
-
-  if (now - lastDisplay >= 5000) {
-
-    lastDisplay = now;
 
     displayStatus();
   }
